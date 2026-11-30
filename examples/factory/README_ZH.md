@@ -1,7 +1,7 @@
 <h1 align="center">ESP-Brookesia 出厂固件</h1>
 
 <p align="center">
-  <a href="https://github.com/espressif/esp-idf/releases"><img src="https://img.shields.io/badge/ESP--IDF-v5.5.6%20%7C%20v6.1-E7352C?logo=espressif" alt="ESP-IDF"></a>
+  <a href="https://github.com/espressif/esp-idf/releases"><img src="https://img.shields.io/badge/ESP--IDF-v5.5.6%20%7C%20v6.1.1-E7352C?logo=espressif" alt="ESP-IDF"></a>
   <a href="https://www.espressif.com/en/products/socs/esp32-p4"><img src="https://img.shields.io/badge/target-ESP32--P4-1F6FEB" alt="Target"></a>
   <a href="https://lvgl.io/"><img src="https://img.shields.io/badge/LVGL-9.4.0-2AA9E0?logo=lvgl" alt="LVGL"></a>
 </p>
@@ -35,7 +35,7 @@
 
 ## 🛠️ 编译与烧录
 
-需要 ESP-IDF v5.5.x 或 v6.1，并能访问 ESP Component Registry。在本目录下执行：
+需要 ESP-IDF v5.5.x 或 v6.1.1，并能访问 ESP Component Registry。在本目录下执行：
 
 ```sh
 python -m pip install --upgrade esp-bmgr-assist

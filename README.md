@@ -105,7 +105,7 @@ The ESP32-P4 does not have built-in Wi-Fi or Bluetooth. The on-board ESP32-C5 co
 
 | Framework | Version | Examples |
 | --- | --- | ---: |
-| ESP-IDF | `v5.5.6`, `v6.1` | 20 |
+| ESP-IDF | `v5.5.6`, `v6.1.1` | 20 |
 | Arduino-ESP32 | `3.3.12` | 11 |
 
 ## 📚 Resources

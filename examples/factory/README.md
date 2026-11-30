@@ -1,7 +1,7 @@
 <h1 align="center">ESP-Brookesia Factory Firmware</h1>
 
 <p align="center">
-  <a href="https://github.com/espressif/esp-idf/releases"><img src="https://img.shields.io/badge/ESP--IDF-v5.5.6%20%7C%20v6.1-E7352C?logo=espressif" alt="ESP-IDF"></a>
+  <a href="https://github.com/espressif/esp-idf/releases"><img src="https://img.shields.io/badge/ESP--IDF-v5.5.6%20%7C%20v6.1.1-E7352C?logo=espressif" alt="ESP-IDF"></a>
   <a href="https://www.espressif.com/en/products/socs/esp32-p4"><img src="https://img.shields.io/badge/target-ESP32--P4-1F6FEB" alt="Target"></a>
   <a href="https://lvgl.io/"><img src="https://img.shields.io/badge/LVGL-9.4.0-2AA9E0?logo=lvgl" alt="LVGL"></a>
 </p>
@@ -35,7 +35,7 @@
 
 ## 🛠️ Build and flash
 
-You need ESP-IDF v5.5.x or v6.1 and network access to the ESP Component Registry. Run from this directory:
+You need ESP-IDF v5.5.x or v6.1.1 and network access to the ESP Component Registry. Run from this directory:
 
 ```sh
 python -m pip install --upgrade esp-bmgr-assist

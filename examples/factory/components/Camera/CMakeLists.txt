@@ -1,3 +1,9 @@
+# Keep dependencies visible during IDF's early expansion.
+if(NOT CMAKE_BUILD_EARLY_EXPANSION AND CONFIG_FACTORY_NO_CAMERA)
+    idf_component_register()
+    return()
+endif()
+
 # CONFIGURE_DEPENDS re-checks the glob on every build, so newly added sources
 # are compiled without a manual reconfigure. It is not allowed during the
 # early requirement expansion, which runs this file in CMake script mode.

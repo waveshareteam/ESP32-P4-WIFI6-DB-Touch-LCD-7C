@@ -36,8 +36,7 @@ idf.py -p PORT flash monitor
 
 I2C 速度支持两种模式：标准模式 100 kHz 和快速模式 400 kHz。可在
 `menuconfig -> Example Configuration -> Default I2C speed` 中选择上电默认速度。
-设备上电后会自动持续发送波形测试数据（默认地址 `0x50`、数据 `0x55`）。
-运行时通过 `i2cconfig --freq` 切换，切换后会自动重启波形发送任务。
+运行时可通过 `i2cconfig --freq` 切换速度。
 
 默认 ESP32-P4 引脚：
 
@@ -64,8 +63,7 @@ i2c-tools> i2cget -c 0x50 -r 0x00 -l 1
 i2c-tools> i2cset -c 0x50 -r 0x00 0x12
 ```
 
-示波器抓波形时只需连接 SDA、SCL 和 GND。即使没有连接从设备，波形测试也会
-继续发送完整事务；如需修改测试地址、数据或发送间隔，可在 `menuconfig` 中配置。
+用示波器抓波形时，连接 SDA、SCL 和 GND，然后执行 `i2cdetect` 产生总线通信。
 
 在控制台中使用 `help` 查看支持的命令和参数。
 

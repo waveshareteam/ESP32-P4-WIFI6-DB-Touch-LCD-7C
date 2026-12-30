@@ -5,6 +5,8 @@
  */
 #include "MusicPlayer.hpp"
 #include <cstdlib>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -179,6 +181,14 @@ namespace esp_brookesia::apps
                 }
             }
 
+            // Wait briefly for audio_task to leave PLAYING so an in-flight write
+            // or EOF mute callback does not race with the next foreground app.
+            const TickType_t wait_start = xTaskGetTickCount();
+            while (audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING &&
+                    (xTaskGetTickCount() - wait_start) < pdMS_TO_TICKS(250)) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+
             // Close the ES8389 playback and record devices so the next app that needs audio
             // (SpecAnalyzer, Xiaozhi, ...) gets the shared I2S path immediately.
             esp_err_t stop_ret = board_codec_dev_stop();
@@ -198,12 +208,11 @@ namespace esp_brookesia::apps
             return true;
         }
 
-        // Reopen what pause() released. board_codec_init() only creates the
-        // codec objects, so the output stream closed by dev_stop() has to be
-        // reopened explicitly before the player writes again.
+        // Reopen with the audio player's own track format so a 44.1 kHz track
+        // does not resume at 16 kHz after XiaozhiApp or SpecAnalyzer ran.
         esp_err_t ret = board_codec_init();
         if (ret == ESP_OK) {
-            ret = board_codec_dev_resume();
+            ret = board_player_resume_codec();
         }
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Reopen audio codec failed: %s", esp_err_to_name(ret));

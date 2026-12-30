@@ -52,6 +52,7 @@ idf_component_register(
         Settings
         mbedtls
         mcp-c-sdk
+        mqtt
         spi_flash
     WHOLE_ARCHIVE
 )
@@ -68,9 +69,16 @@ set(xiaozhi_font_dst "${CMAKE_CURRENT_LIST_DIR}/../../spiffs/xiaozhi/font.bin")
 if(xiaozhi_fonts_dir AND EXISTS "${xiaozhi_font_src}")
     file(COPY_FILE "${xiaozhi_font_src}" "${xiaozhi_font_dst}" ONLY_IF_DIFFERENT)
 else()
-    message(STATUS "xiaozhi-fonts common font not found; skipping SPIFFS font copy")
+    message(WARNING "xiaozhi-fonts common font not found at ${xiaozhi_font_src}; skipping SPIFFS font copy")
 endif()
 
-# esp_xiaozhi leaves the WebSocket task at the client's 4 KB default, which MCP
-# tools/list overflows; XiaozhiWebsocketStack.cpp raises it through this wrap.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_websocket_client_init")
+# esp_xiaozhi leaves WebSocket (4 KB) and MQTT (6 KB) tasks with undersized stacks
+# for MCP tools/list, sets MQTT reconnect to 10 s (colliding with the 10 s fallback),
+# and sends WebSocket frames with portMAX_DELAY. XiaozhiWebsocketStack.cpp fixes all
+# three through these link wraps without patching managed_components.
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=esp_websocket_client_init"
+    "-Wl,--wrap=esp_websocket_client_send_text"
+    "-Wl,--wrap=esp_websocket_client_send_bin"
+    "-Wl,--wrap=esp_mqtt_client_init"
+)

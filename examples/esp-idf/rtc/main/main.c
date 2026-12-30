@@ -12,7 +12,7 @@
 #include "pcf85063a.h"
 
 #ifndef RTC_TEST_ENABLE_INTERRUPT
-#define RTC_TEST_ENABLE_INTERRUPT 0
+#define RTC_TEST_ENABLE_INTERRUPT 1
 #endif
 
 #if RTC_TEST_ENABLE_INTERRUPT
@@ -255,12 +255,12 @@ static esp_err_t test_timer(pcf85063a_dev_t *rtc)
 #endif
 
     ESP_LOGI(TAG, "Testing timer value, mode, countdown and flag");
-    ESP_RETURN_ON_ERROR(pcf85063a_set_timer_value(rtc, RTC_TIMER_SECONDS), TAG, "set timer value");
-    ESP_RETURN_ON_ERROR(pcf85063a_set_timer_mode(rtc, timer_mode), TAG, "set timer mode");
-    ESP_RETURN_ON_ERROR(pcf85063a_set_timer_safe(rtc, RTC_TIMER_SECONDS, timer_mode), TAG, "enable timer");
+    ESP_RETURN_ON_ERROR(pcf85063a_disable_timer(rtc), TAG, "stop previous timer");
+    ESP_RETURN_ON_ERROR(pcf85063a_clear_timer_flag(rtc), TAG, "clear previous timer flag");
 #if RTC_TEST_ENABLE_INTERRUPT
     while (xSemaphoreTake(s_rtc_int_sem, 0) == pdTRUE) {}
 #endif
+    ESP_RETURN_ON_ERROR(pcf85063a_set_timer_safe(rtc, RTC_TIMER_SECONDS, timer_mode), TAG, "enable timer");
     ESP_RETURN_ON_ERROR(pcf85063a_get_timer_value(rtc, &before), TAG, "read timer value");
     vTaskDelay(pdMS_TO_TICKS(1100));
     ESP_RETURN_ON_ERROR(pcf85063a_get_timer_value(rtc, &after), TAG, "read timer countdown");
@@ -284,21 +284,14 @@ static esp_err_t test_timer(pcf85063a_dev_t *rtc)
     return pcf85063a_disable_timer(rtc);
 }
 
-static esp_err_t test_reset(pcf85063a_dev_t *rtc)
-{
-    pcf85063a_datetime_t after_reset = {0};
-    ESP_LOGI(TAG, "Testing software reset and post-reset RTC access");
-    ESP_RETURN_ON_ERROR(pcf85063a_reset(rtc), TAG, "software reset");
-    vTaskDelay(pdMS_TO_TICKS(20));
-    ESP_RETURN_ON_ERROR(pcf85063a_get_time_date(rtc, &after_reset), TAG, "read after reset");
-    return expect(rtc_time_is_valid(&after_reset), "RTC readable after reset");
-}
-
 static void rtc_test_task(void *arg)
 {
     i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)arg;
     pcf85063a_dev_t rtc = {0};
     pcf85063a_datetime_t now = {0};
+    const pcf85063a_datetime_t firmware_build_time = build_time();
+
+    log_rtc_time("Firmware build time", &firmware_build_time);
     esp_err_t ret = pcf85063a_init(&rtc, bus, PCF85063A_ADDRESS);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "PCF85063A init failed: %s", esp_err_to_name(ret));
@@ -314,7 +307,7 @@ static void rtc_test_task(void *arg)
     }
     log_rtc_time("Initial time", &now);
     if (!rtc_time_is_valid(&now)) {
-        now = build_time();
+        now = firmware_build_time;
         ESP_LOGW(TAG, "RTC time is invalid; setting build time once");
         ESP_ERROR_CHECK(pcf85063a_set_time_date(&rtc, now));
         ESP_ERROR_CHECK(pcf85063a_get_time_date(&rtc, &now));
@@ -328,9 +321,8 @@ static void rtc_test_task(void *arg)
     ESP_ERROR_CHECK(pcf85063a_get_time_date(&rtc, &now));
     ESP_ERROR_CHECK(test_alarm(&rtc, &now));
     ESP_ERROR_CHECK(test_timer(&rtc));
-    ESP_ERROR_CHECK(test_reset(&rtc));
 
-    ESP_LOGI(TAG, "All exposed PCF85063A function tests finished");
+    ESP_LOGI(TAG, "PCF85063A function tests finished");
     ESP_LOGI(TAG, "Starting 1-second RTC time output");
     while (true) {
         if (pcf85063a_get_time_date(&rtc, &now) == ESP_OK) {

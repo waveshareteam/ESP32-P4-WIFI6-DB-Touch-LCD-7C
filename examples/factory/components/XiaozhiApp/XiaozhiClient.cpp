@@ -62,6 +62,12 @@ public:
         if (ret != ESP_OK) {
             return ret;
         }
+        ret = esp_mcp_set_xiaozhi_compatibility(_mcp, true);
+        if (ret != ESP_OK) {
+            esp_mcp_destroy(_mcp);
+            _mcp = nullptr;
+            return ret;
+        }
 
         ret = registerXiaozhiDeveloperTools(_mcp);
         if (ret != ESP_OK) {
@@ -104,18 +110,28 @@ public:
             return ret;
         }
 
+#ifndef CONFIG_FACTORY_NO_CAMERA
         setXiaozhiDeveloperToolsChat(_chat);
-        _callbacks_enabled.store(true);
+#endif
+        _callbacks_enabled.store(true, std::memory_order_release);
+        _tx_enabled.store(true, std::memory_order_release);
         ret = esp_xiaozhi_chat_start(_chat);
         if (ret != ESP_OK) {
+#ifndef CONFIG_FACTORY_NO_CAMERA
             setXiaozhiDeveloperToolsChat(0);
-            _callbacks_enabled.store(false);
+#endif
+            _tx_enabled.store(false, std::memory_order_release);
+            _callbacks_enabled.store(false, std::memory_order_release);
             (void)esp_event_handler_instance_unregister(
                 ESP_XIAOZHI_CHAT_EVENTS,
                 ESP_EVENT_ANY_ID,
                 _event_instance
             );
             _event_instance = nullptr;
+            while (_inflight_callbacks.load(std::memory_order_acquire) != 0 ||
+                    _inflight_tx.load(std::memory_order_acquire) != 0) {
+                vTaskDelay(1);
+            }
             (void)esp_xiaozhi_chat_deinit(_chat);
             _chat = 0;
             esp_mcp_destroy(_mcp);
@@ -133,9 +149,16 @@ public:
 
     esp_err_t stop()
     {
+        _tx_enabled.store(false, std::memory_order_release);
         _callbacks_enabled.store(false, std::memory_order_release);
         _connected.store(false);
         _channel_open.store(false);
+
+        // Cancel any in-flight camera/vision MCP tool first so the transport task
+        // can exit immediately without waiting for an HTTPS upload or LVGL lock.
+#ifndef CONFIG_FACTORY_NO_CAMERA
+        setXiaozhiDeveloperToolsChat(0);
+#endif
 
         if (_event_instance != nullptr) {
             (void)esp_event_handler_instance_unregister(
@@ -146,14 +169,14 @@ public:
             _event_instance = nullptr;
         }
 
-        // Wait for any in-flight callbacks (e.g. sys_evt task) to exit before
+        // Wait for any in-flight callbacks and outbound TX calls to exit before
         // tearing down _chat and destroying Impl/_callbacks.
-        while (_inflight_callbacks.load(std::memory_order_acquire) != 0) {
+        while (_inflight_callbacks.load(std::memory_order_acquire) != 0 ||
+                _inflight_tx.load(std::memory_order_acquire) != 0) {
             vTaskDelay(1);
         }
 
         esp_err_t ret = ESP_OK;
-        setXiaozhiDeveloperToolsChat(0);
         if (_chat != 0) {
             esp_xiaozhi_chat_handle_t chat = _chat;
             _chat = 0;
@@ -169,7 +192,8 @@ public:
 
     esp_err_t openAudioChannel()
     {
-        if (_chat == 0 || !_connected.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load()) {
             return ESP_ERR_INVALID_STATE;
         }
         if (_channel_open.load()) {
@@ -200,7 +224,8 @@ public:
 
     esp_err_t closeAudioChannel()
     {
-        if (_chat == 0) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0) {
             return ESP_ERR_INVALID_STATE;
         }
         if (!_channel_open.load()) {
@@ -230,7 +255,8 @@ public:
     esp_err_t sendAudio(const uint8_t *data, size_t len, uint32_t timestamp)
     {
         (void)timestamp;
-        if (_chat == 0 || !_connected.load() || !_channel_open.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load() || !_channel_open.load()) {
             return ESP_ERR_INVALID_STATE;
         }
         if (!data || len == 0) {
@@ -243,7 +269,8 @@ public:
 
     esp_err_t sendWakeWordDetected(const std::string &wake_word)
     {
-        if (_chat == 0 || !_connected.load() || !_channel_open.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load() || !_channel_open.load()) {
             return ESP_ERR_INVALID_STATE;
         }
         return esp_xiaozhi_chat_send_wake_word(_chat, wake_word.c_str());
@@ -251,7 +278,8 @@ public:
 
     esp_err_t sendStartListening(ListeningMode mode)
     {
-        if (_chat == 0 || !_connected.load() || !_channel_open.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load() || !_channel_open.load()) {
             return ESP_ERR_INVALID_STATE;
         }
 
@@ -273,7 +301,8 @@ public:
 
     esp_err_t sendStopListening()
     {
-        if (_chat == 0 || !_connected.load() || !_channel_open.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load() || !_channel_open.load()) {
             return ESP_ERR_INVALID_STATE;
         }
         return esp_xiaozhi_chat_send_stop_listening(_chat);
@@ -281,7 +310,8 @@ public:
 
     esp_err_t sendAbortSpeaking(AbortReason reason)
     {
-        if (_chat == 0 || !_connected.load() || !_channel_open.load()) {
+        TxGuard tx(this);
+        if (!tx || _chat == 0 || !_connected.load() || !_channel_open.load()) {
             return ESP_ERR_INVALID_STATE;
         }
         const esp_xiaozhi_chat_abort_speaking_reason_t component_reason =
@@ -299,8 +329,43 @@ private:
     esp_event_handler_instance_t _event_instance = nullptr;
     std::atomic<bool> _callbacks_enabled{false};
     std::atomic<uint32_t> _inflight_callbacks{0};
+    std::atomic<bool> _tx_enabled{false};
+    std::atomic<uint32_t> _inflight_tx{0};
     std::atomic<bool> _connected{false};
     std::atomic<bool> _channel_open{false};
+
+    class TxGuard {
+    public:
+        explicit TxGuard(Impl *impl): _impl(impl)
+        {
+            if (!_impl) {
+                return;
+            }
+            _impl->_inflight_tx.fetch_add(1, std::memory_order_acq_rel);
+            if (_impl->_tx_enabled.load(std::memory_order_acquire)) {
+                _active = true;
+            } else {
+                _impl->_inflight_tx.fetch_sub(1, std::memory_order_acq_rel);
+                _impl = nullptr;
+            }
+        }
+
+        ~TxGuard()
+        {
+            if (_impl) {
+                _impl->_inflight_tx.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+
+        explicit operator bool() const
+        {
+            return _active;
+        }
+
+    private:
+        Impl *_impl = nullptr;
+        bool _active = false;
+    };
 
     class CallbackGuard {
     public:
@@ -402,25 +467,6 @@ private:
         case ESP_XIAOZHI_CHAT_EVENT_CHAT_ERROR: {
             auto *error =
                 static_cast<esp_xiaozhi_chat_error_info_t *>(event_data);
-            const bool transport_error =
-                error && error->source && strcmp(error->source, "transport") == 0;
-            if (transport_error) {
-                ESP_LOGW(
-                    TAG,
-                    "Reconnecting after transport error: %s",
-                    error ? esp_err_to_name(error->code) : "unknown"
-                );
-                // esp_xiaozhi reports a transport error immediately before (or
-                // alongside) DISCONNECTED. Treat it as a reconnectable link
-                // transition; promoting it to ChatError makes the UI show a
-                // permanent service failure while the websocket is recovering.
-                const bool was_connected = self->_connected.exchange(false);
-                self->_channel_open.store(false);
-                if (was_connected && self->_callbacks.onDisconnected) {
-                    self->_callbacks.onDisconnected();
-                }
-                break;
-            }
             ESP_LOGE(
                 TAG,
                 "Xiaozhi chat error: %s (%s)",
@@ -486,11 +532,9 @@ private:
             }
             break;
         case ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE:
-            // Clear the component session while the goodbye transport event
-            // is still ordered ahead of a possible disconnect event.
-            if (self->_channel_open.exchange(false) && self->_chat != 0) {
-                (void)esp_xiaozhi_chat_close_audio_channel(self->_chat);
-            }
+            // Do not perform blocking network I/O (esp_xiaozhi_chat_close_audio_channel)
+            // inside the system event loop task; XiaozhiApp closes the channel on its
+            // control task after any queued TTS audio finishes draining.
             if (self->_callbacks.onServerGoodbye) {
                 self->_callbacks.onServerGoodbye();
             }

@@ -16,8 +16,9 @@ The example performs these tests in order:
 6. Test Offset and RAM register read/write and restore the original RAM value.
 7. Set and read an Alarm, then wait for the Alarm Flag and GPIO20 interrupt.
 8. Start a 5-second, 1 Hz Timer and test countdown, Timer Flag, flag clearing, and GPIO20 interrupt.
-9. Perform a software reset and verify that the RTC can still be read afterward.
-10. After all tests finish, print the current RTC time once per second.
+9. After all tests finish, print the current RTC time once per second.
+
+The startup tests skip software reset to preserve the battery-backed date and time.
 
 The component does not provide dedicated Offset or RAM helper functions. These registers are tested through its public generic register read/write APIs.
 
@@ -61,8 +62,7 @@ I (...) rtc_test: PASS: alarm GPIO20 interrupt
 I (...) rtc_test: PASS: timer countdown
 I (...) rtc_test: PASS: timer flag trigger
 I (...) rtc_test: PASS: timer GPIO20 interrupt
-I (...) rtc_test: PASS: RTC readable after reset
-I (...) rtc_test: All exposed PCF85063A function tests finished
+I (...) rtc_test: PCF85063A function tests finished
 I (...) rtc_test: Starting 1-second RTC time output
 I (...) rtc_test: RTC time:  2026.7.29  3 14:30:0
 ```

@@ -40,6 +40,8 @@ public:
         bool multiline_subtitle = false
     );
     void destroy();
+    void pause();
+    void resume();
 
     void setNetworkReady(bool ready);
     void setStatus(const char *status);
@@ -97,6 +99,7 @@ private:
     const lv_font_t *_text_font = nullptr;
     const lv_font_t *_emoji_font = nullptr;
 
+    bool _multiline_subtitle = false;
     bool _network_state_valid = false;
     bool _network_ready = false;
     bool _activation_state_valid = false;

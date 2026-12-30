@@ -27,7 +27,9 @@ typedef struct _gd_GCE {
 typedef struct _gd_GIF {
     lv_fs_file_t fd;
     const char * data;
+    uint32_t data_size;
     uint8_t is_file;
+    uint8_t read_error;
     uint32_t f_rw_p;
     int32_t anim_start;
     uint16_t width, height;
@@ -54,6 +56,7 @@ typedef struct _gd_GIF {
 gd_GIF * gd_open_gif_file(const char * fname);
 
 gd_GIF * gd_open_gif_data(const void * data);
+gd_GIF * gd_open_gif_data_len(const void * data, size_t data_size);
 
 void gd_render_frame(gd_GIF * gif, uint8_t * buffer);
 

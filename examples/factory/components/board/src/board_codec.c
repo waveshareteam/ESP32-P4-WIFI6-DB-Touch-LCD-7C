@@ -33,6 +33,7 @@ static bool s_capture_active = false;
 static uint32_t s_capture_rate;
 static uint32_t s_capture_bits;
 static int _vloume_intensity = CODEC_DEFAULT_VOLUME;
+static bool _is_muted = false;
 /* Last output format opened on the codec, so dev_resume() restores the track's
  * sample rate instead of falling back to the default one. */
 static uint32_t _out_rate = CODEC_DEFAULT_SAMPLE_RATE;
@@ -558,6 +559,9 @@ esp_err_t board_codec_set_voice_fs(uint32_t rate, uint32_t bits_cfg)
     ret = esp_codec_dev_open(play_dev_handle, &output_fs);
     if (ret == ESP_OK) {
         ret = esp_codec_dev_set_out_mute(play_dev_handle, false);
+        if (ret == ESP_OK) {
+            _is_muted = false;
+        }
     }
     if (ret != ESP_OK) {
         (void)board_codec_dev_stop();
@@ -615,8 +619,16 @@ esp_err_t board_codec_mute_set(bool enable)
 {
     ESP_RETURN_ON_ERROR(board_audio_output_lock(), TAG, "Lock codec mute failed");
     esp_err_t ret = play_dev_handle ? esp_codec_dev_set_out_mute(play_dev_handle, enable) : ESP_ERR_INVALID_STATE;
+    if (ret == ESP_OK) {
+        _is_muted = enable;
+    }
     board_audio_output_unlock();
     return ret;
+}
+
+bool board_codec_mute_get(void)
+{
+    return _is_muted;
 }
 
 esp_err_t board_codec_dev_stop(void)

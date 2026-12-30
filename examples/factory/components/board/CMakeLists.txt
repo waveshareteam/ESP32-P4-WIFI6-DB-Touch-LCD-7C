@@ -1,6 +1,5 @@
 set(SRCS "")
 list(APPEND SRCS
-    "src/board_camera.c"
     "src/board_codec.c"
     "src/board_audio.c"
     "src/board_display.c"
@@ -13,6 +12,10 @@ list(APPEND SRCS
     "src/board_button.c"
     "src/board_usb.c"
 )
+
+if(NOT CONFIG_FACTORY_NO_CAMERA)
+    list(APPEND SRCS "src/board_camera.c")
+endif()
 
 set(INCLUDE_DIRS "include")
 

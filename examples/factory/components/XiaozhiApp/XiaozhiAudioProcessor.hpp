@@ -55,6 +55,7 @@ public:
 
     bool enableWakeWord(bool enable);
     bool enableVoiceProcessing(bool enable);
+    void resetInputBuffer();
 
     /**
      * Raise the wake word threshold while the device is speaking, so echo left after AEC

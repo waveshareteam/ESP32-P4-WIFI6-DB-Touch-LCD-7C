@@ -19,6 +19,9 @@ idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c
 idf.py build flash monitor
 ```
 
+CAN 默认位速率为 250 kbit/s。需要调整时，运行 `idf.py menuconfig`，
+修改 `Example Configuration → TWAI bitrate (bit/s)`，并让总线上各节点使用相同的 CAN 位速率。
+
 ## 预期现象
 
 串口监视器记录已发送的帧和总线状态，总线上的监听节点能收到这些帧。

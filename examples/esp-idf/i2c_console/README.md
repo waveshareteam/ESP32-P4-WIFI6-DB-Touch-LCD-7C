@@ -37,10 +37,8 @@ In `menuconfig`, check **Example Configuration**:
 - `Store command history in flash`
 
 The I2C speed can be selected as 100 kHz or 400 kHz in
-`menuconfig -> Example Configuration -> Default I2C speed`. After boot, the
-example continuously transmits waveform test data (default address `0x50`,
-data `0x55`). The runtime `i2cconfig --freq` command changes the speed and
-restarts the waveform task.
+`menuconfig -> Example Configuration -> Default I2C speed`. Use
+`i2cconfig --freq` to change the speed at runtime.
 
 Default ESP32-P4 pins:
 
@@ -71,9 +69,8 @@ i2c-tools> i2cget -c 0x50 -r 0x00 -l 1
 i2c-tools> i2cset -c 0x50 -r 0x00 0x12
 ```
 
-For oscilloscope capture, connect SDA, SCL, and GND. The waveform task keeps
-transmitting even without a slave device; address, data, and interval can be
-adjusted in `menuconfig`.
+For oscilloscope capture, connect SDA, SCL, and GND, then run `i2cdetect`
+to generate bus traffic.
 
 Use `help` in the console to list supported commands and arguments.
 

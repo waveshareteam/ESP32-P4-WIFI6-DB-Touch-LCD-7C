@@ -105,6 +105,75 @@ void setLabelTextIfChanged(lv_obj_t *label, const char *text)
     }
 }
 
+bool validateCbinFont(const uint8_t *data, size_t size)
+{
+    if (!data || size < sizeof(lv_font_t)) {
+        return false;
+    }
+
+    lv_font_t font = {};
+    memcpy(&font, data, sizeof(font));
+    const uintptr_t dsc_offset = reinterpret_cast<uintptr_t>(font.dsc);
+    if (dsc_offset == 0 || dsc_offset >= size ||
+            size - dsc_offset < sizeof(lv_font_fmt_txt_dsc_t)) {
+        return false;
+    }
+
+    const size_t dsc_avail = size - dsc_offset;
+    lv_font_fmt_txt_dsc_t dsc = {};
+    memcpy(&dsc, data + dsc_offset, sizeof(dsc));
+
+    const uintptr_t bitmap_off = reinterpret_cast<uintptr_t>(dsc.glyph_bitmap);
+    const uintptr_t glyph_dsc_off = reinterpret_cast<uintptr_t>(dsc.glyph_dsc);
+    if ((bitmap_off != 0 && bitmap_off >= dsc_avail) ||
+            (glyph_dsc_off != 0 && glyph_dsc_off >= dsc_avail)) {
+        return false;
+    }
+
+    if (dsc.cmap_num > 0) {
+        if (dsc.cmap_num > 512) {
+            return false;
+        }
+        const uintptr_t cmaps_off = reinterpret_cast<uintptr_t>(dsc.cmaps);
+        constexpr size_t CBIN_CMAP_ENTRY_SIZE = 20;
+        const size_t cmaps_bytes = static_cast<size_t>(dsc.cmap_num) * CBIN_CMAP_ENTRY_SIZE;
+        if (cmaps_off >= dsc_avail || dsc_avail - cmaps_off < cmaps_bytes) {
+            return false;
+        }
+        const size_t cmaps_avail = dsc_avail - cmaps_off;
+        const uint8_t *ptr = data + dsc_offset + cmaps_off;
+        for (uint16_t i = 0; i < dsc.cmap_num; ++i) {
+            uint32_t unicode_list_off = 0;
+            uint32_t glyph_ofs_off = 0;
+            memcpy(&unicode_list_off, ptr + 8, sizeof(unicode_list_off));
+            memcpy(&glyph_ofs_off, ptr + 12, sizeof(glyph_ofs_off));
+            if ((unicode_list_off != 0 && unicode_list_off >= cmaps_avail) ||
+                    (glyph_ofs_off != 0 && glyph_ofs_off >= cmaps_avail)) {
+                return false;
+            }
+            ptr += CBIN_CMAP_ENTRY_SIZE;
+        }
+    }
+
+    if (dsc.kern_dsc != nullptr) {
+        const uintptr_t kern_off = reinterpret_cast<uintptr_t>(dsc.kern_dsc);
+        if (dsc.kern_classes == 1) {
+            if (kern_off >= dsc_avail ||
+                    dsc_avail - kern_off < sizeof(lv_font_fmt_txt_kern_classes_t)) {
+                return false;
+            }
+        } else if (dsc.kern_classes == 0) {
+            if (kern_off >= dsc_avail ||
+                    dsc_avail - kern_off < sizeof(lv_font_fmt_txt_kern_pair_t)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 void setHidden(lv_obj_t *object, bool hidden)
 {
     if (!object || lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN) == hidden) {
@@ -122,7 +191,14 @@ void setHidden(lv_obj_t *object, bool hidden)
 
 XiaozhiUi::~XiaozhiUi()
 {
-    destroy();
+    if (_root) {
+        if (board_display_lock(-1)) {
+            destroy();
+            board_display_unlock();
+        } else {
+            ESP_LOGE(TAG, "Unable to lock LVGL in ~XiaozhiUi()");
+        }
+    }
     _emoji_font = nullptr;
     releaseTextFont();
     _text_font = &font_puhui_basic_30_4;
@@ -161,6 +237,7 @@ bool XiaozhiUi::create(
     destroyView();
     _action_callback = action_callback;
     _action_context = action_context;
+    _multiline_subtitle = multiline_subtitle;
     _text_font = _cbin_font ? _cbin_font : &font_puhui_basic_30_4;
 
     // TODO(theme): loadTheme() always returns light, so DARK_THEME is unused.
@@ -317,6 +394,24 @@ void XiaozhiUi::destroy()
     destroyView();
 }
 
+void XiaozhiUi::pause()
+{
+#if XIAOZHI_THEME_ENABLED
+    if (_active_gif) {
+        _active_gif->Pause();
+    }
+#endif
+}
+
+void XiaozhiUi::resume()
+{
+#if XIAOZHI_THEME_ENABLED
+    if (_active_gif) {
+        _active_gif->Resume();
+    }
+#endif
+}
+
 void XiaozhiUi::destroyView()
 {
 #if XIAOZHI_THEME_ENABLED
@@ -386,6 +481,27 @@ void XiaozhiUi::setChatMessage(const char *role, const char *text)
     }
 
     const char *value = text ? text : "";
+    if (!_multiline_subtitle && (strchr(value, '\n') != nullptr || strchr(value, '\r') != nullptr)) {
+        // Normalize newlines to single spaces so LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+        // scrolls the full message horizontally instead of vertically clipping lines.
+        std::string single_line;
+        single_line.reserve(strlen(value));
+        bool last_was_space = false;
+        for (const char *p = value; *p != '\0'; ++p) {
+            if (*p == '\r' || *p == '\n') {
+                if (!last_was_space && !single_line.empty()) {
+                    single_line.push_back(' ');
+                    last_was_space = true;
+                }
+            } else {
+                single_line.push_back(*p);
+                last_was_space = (*p == ' ');
+            }
+        }
+        setLabelTextIfChanged(_subtitle_label, single_line.c_str());
+        setHidden(_subtitle_bar, single_line.empty());
+        return;
+    }
     setLabelTextIfChanged(_subtitle_label, value);
     setHidden(_subtitle_bar, value[0] == '\0');
 }
@@ -426,19 +542,26 @@ void XiaozhiUi::setEmotion(const char *emotion)
         LvglGif *gif = nullptr;
         int image_w = 0;
         int image_h = 0;
+        bool custom_ok = true;
         if (custom->is_gif) {
+            // Keep at most 2 decoded GIFs cached to bound PSRAM and timer usage.
+            if (_gifs.find(name) == _gifs.end() && _gifs.size() >= 2) {
+                _gifs.clear();
+            }
             auto &slot = _gifs[name];
             if (!slot) {
                 slot = std::make_unique<LvglGif>(&custom->dsc);
             }
             if (!slot->IsLoaded()) {
-                ESP_LOGW(TAG, "Custom emoji %s is not a valid GIF", name);
-                return;
+                ESP_LOGW(TAG, "Custom emoji %s is not a valid GIF; falling back", name);
+                _gifs.erase(name);
+                custom_ok = false;
+            } else {
+                gif = slot.get();
+                source = gif->image_dsc();
+                image_w = gif->width();
+                image_h = gif->height();
             }
-            gif = slot.get();
-            source = gif->image_dsc();
-            image_w = gif->width();
-            image_h = gif->height();
         } else {
             lv_image_header_t header = {};
             if (lv_image_decoder_get_info(&custom->dsc, &header) == LV_RESULT_OK) {
@@ -446,40 +569,43 @@ void XiaozhiUi::setEmotion(const char *emotion)
                 image_h = header.h;
             }
         }
-        lv_image_set_src(_emoji_image, source);
+        if (custom_ok) {
+            lv_image_set_src(_emoji_image, source);
 
-        // The emoji box is 96 px; a larger custom image would be clipped, so grow the box to the
-        // image (scaled down to CUSTOM_EMOJI_MAX_SIZE) and let it draw outside its bounds.
-        int box_size = EMOJI_BOX_SIZE;
-        int scale = LV_SCALE_NONE;
-        if (image_w > 0 && image_h > 0) {
-            const int largest = image_w > image_h ? image_w : image_h;
-            if (largest > CUSTOM_EMOJI_MAX_SIZE) {
-                scale = CUSTOM_EMOJI_MAX_SIZE * LV_SCALE_NONE / largest;
+            // Grow the emoji box up to CUSTOM_EMOJI_MAX_SIZE and shift upward so its
+            // bottom edge never overlaps _subtitle_bar.
+            int box_size = EMOJI_BOX_SIZE;
+            int scale = LV_SCALE_NONE;
+            if (image_w > 0 && image_h > 0) {
+                const int largest = image_w > image_h ? image_w : image_h;
+                if (largest > CUSTOM_EMOJI_MAX_SIZE) {
+                    scale = CUSTOM_EMOJI_MAX_SIZE * LV_SCALE_NONE / largest;
+                }
+                box_size = largest * scale / LV_SCALE_NONE;
+                if (box_size < EMOJI_BOX_SIZE) {
+                    box_size = EMOJI_BOX_SIZE;
+                }
             }
-            box_size = largest * scale / LV_SCALE_NONE;
-            if (box_size < EMOJI_BOX_SIZE) {
-                box_size = EMOJI_BOX_SIZE;
-            }
-        }
-        ESP_LOGI(TAG, "Custom emoji %s: %dx%d %s, %u bytes, box=%d scale=%d", name, image_w, image_h,
-                 custom->is_gif ? "GIF" : "PNG", static_cast<unsigned>(custom->dsc.data_size), box_size, scale);
-        lv_image_set_scale(_emoji_image, scale);
-        lv_obj_add_flag(_emoji_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-        lv_obj_set_size(_emoji_box, box_size, box_size);
-        lv_obj_align(_emoji_box, LV_ALIGN_CENTER, 0, EMOJI_CENTER_OFFSET_Y);
-        lv_obj_center(_emoji_image);
+            const int offset_y = EMOJI_CENTER_OFFSET_Y - (box_size - EMOJI_BOX_SIZE) / 2;
+            ESP_LOGI(TAG, "Custom emoji %s: %dx%d %s, %u bytes, box=%d scale=%d", name, image_w, image_h,
+                     custom->is_gif ? "GIF" : "PNG", static_cast<unsigned>(custom->dsc.data_size), box_size, scale);
+            lv_image_set_scale(_emoji_image, scale);
+            lv_obj_add_flag(_emoji_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+            lv_obj_set_size(_emoji_box, box_size, box_size);
+            lv_obj_align(_emoji_box, LV_ALIGN_CENTER, 0, offset_y);
+            lv_obj_center(_emoji_image);
 
-        if (gif) {
-            lv_obj_t *image = _emoji_image;
-            gif->SetFrameCallback([image]() { lv_obj_invalidate(image); });
-            gif->Start();
-            _active_gif = gif;
+            if (gif) {
+                lv_obj_t *image = _emoji_image;
+                gif->SetFrameCallback([image]() { lv_obj_invalidate(image); });
+                gif->Start();
+                _active_gif = gif;
+            }
+            setHidden(_emoji_label, true);
+            setHidden(_emoji_image, false);
+            snprintf(_emotion_name, sizeof(_emotion_name), "%s", name);
+            return;
         }
-        setHidden(_emoji_label, true);
-        setHidden(_emoji_image, false);
-        snprintf(_emotion_name, sizeof(_emotion_name), "%s", name);
-        return;
     }
     if (_active_gif) {
         _active_gif->Stop();
@@ -487,6 +613,11 @@ void XiaozhiUi::setEmotion(const char *emotion)
         _active_gif = nullptr;
     }
 #endif
+    if (_emoji_box) {
+        lv_obj_remove_flag(_emoji_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        lv_obj_set_size(_emoji_box, EMOJI_BOX_SIZE, EMOJI_BOX_SIZE);
+        lv_obj_align(_emoji_box, LV_ALIGN_CENTER, 0, EMOJI_CENTER_OFFSET_Y);
+    }
     setHidden(_emoji_image, true);
     setHidden(_emoji_label, false);
 
@@ -559,6 +690,13 @@ bool XiaozhiUi::loadTextFont()
     if (read_size != size) {
         ESP_LOGW(TAG, "Common font read was incomplete (%u/%u)",
                  static_cast<unsigned>(read_size), static_cast<unsigned>(size));
+        heap_caps_free(data);
+        return false;
+    }
+
+    if (!validateCbinFont(data, size)) {
+        ESP_LOGE(TAG, "Common font failed integrity validation (%u bytes); using fallback font",
+                 static_cast<unsigned>(size));
         heap_caps_free(data);
         return false;
     }

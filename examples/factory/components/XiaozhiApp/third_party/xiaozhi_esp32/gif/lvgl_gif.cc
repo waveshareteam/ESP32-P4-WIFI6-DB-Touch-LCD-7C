@@ -12,7 +12,7 @@ LvglGif::LvglGif(const lv_img_dsc_t* img_dsc)
         return;
     }
 
-    gif_ = gd_open_gif_data(img_dsc->data);
+    gif_ = gd_open_gif_data_len(img_dsc->data, img_dsc->data_size);
     if (!gif_) {
         ESP_LOGE(TAG, "Failed to open GIF from image descriptor");
         return;
@@ -199,13 +199,18 @@ void LvglGif::NextFrame() {
 
     // Get next frame
     int has_next = gd_get_frame(gif_);
-    if (has_next == 0) {
-        // Animation truly finished (non-infinite loop)
+    if (has_next <= 0) {
+        // Animation finished (0) or decode error (-1): stop timer to avoid
+        // spinning on corrupt data.
         playing_ = false;
         if (timer_) {
             lv_timer_pause(timer_);
         }
-        ESP_LOGD(TAG, "GIF animation completed");
+        if (has_next < 0) {
+            ESP_LOGW(TAG, "GIF decode error; stopping animation");
+        } else {
+            ESP_LOGD(TAG, "GIF animation completed");
+        }
         return;
     }
 

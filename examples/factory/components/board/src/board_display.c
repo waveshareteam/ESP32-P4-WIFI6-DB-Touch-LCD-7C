@@ -19,8 +19,8 @@
 static const char *TAG = "board_display";
 
 #define BOARD_TOUCH_INIT_ATTEMPTS           (3)
-// Clockwise turn of the LVGL UI on the native 1024x600 panel; the 7C UI is upright at 0.
-#define BOARD_DISPLAY_ROTATION              ESP_LV_ADAPTER_ROTATE_0
+// Clockwise turn of the LVGL UI on the native 1024x600 panel.
+#define BOARD_DISPLAY_ROTATION              ESP_LV_ADAPTER_ROTATE_180
 
 static lv_display_t *s_display = NULL;
 static lv_indev_t *s_touch_indev = NULL;
@@ -74,7 +74,7 @@ static void board_i2c_scan(void)
 
 // esp_lv_adapter only turns the picture; map the native touch points into the rotated LVGL frame.
 // esp_lcd_touch mirrors against the native x_max/y_max first and swaps the axes afterwards.
-static void board_touch_apply_rotation(esp_lcd_touch_handle_t touch)
+static void board_touch_apply_rotation(esp_lcd_touch_handle_t touch, const dev_display_lcd_config_t *lcd)
 {
     bool swap_xy = false;
     bool mirror_x = false;
@@ -95,7 +95,9 @@ static void board_touch_apply_rotation(esp_lcd_touch_handle_t touch)
     default:
         break;
     }
-    // On 7C the GT911 frame matches the panel frame (see board_devices.yaml), so only the rotation applies.
+    // GT911 coordinates are zero-based. esp_lcd_touch mirrors as max - coordinate.
+    touch->config.x_max = lcd->lcd_width - 1;
+    touch->config.y_max = lcd->lcd_height - 1;
     esp_lcd_touch_set_swap_xy(touch, swap_xy);
     esp_lcd_touch_set_mirror_x(touch, mirror_x);
     esp_lcd_touch_set_mirror_y(touch, mirror_y);
@@ -137,7 +139,7 @@ static lv_display_t *board_display_lvgl_init(void)
     dev_lcd_touch_handles_t *touch_handles = NULL;
     if (esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_LCD_TOUCH, (void **)&touch_handles) == ESP_OK
             && touch_handles && touch_handles->touch_handle) {
-        board_touch_apply_rotation(touch_handles->touch_handle);
+        board_touch_apply_rotation(touch_handles->touch_handle, lcd_cfg);
         const esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, touch_handles->touch_handle);
         s_touch_indev = esp_lv_adapter_register_touch(&touch_cfg);
         if (s_touch_indev) {

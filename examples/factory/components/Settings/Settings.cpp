@@ -5,10 +5,14 @@
  */
 #include "Settings.hpp"
 #include "ui/SettingsUI.hpp"
+#include "board_rtc.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #include "esp_sntp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <atomic>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -35,14 +39,70 @@ namespace esp_brookesia::apps
     // Set from both the app task and the Wi-Fi service publisher task.
     static std::atomic<bool> s_time_sync_started{false};
     static std::atomic<bool> s_time_synced{false};
+    static std::atomic<int64_t> s_pending_rtc_epoch{0};
+    static std::atomic<bool> s_rtc_sync_task_running{false};
+
+    static void rtc_sync_task(void *arg)
+    {
+        (void)arg;
+        while (true) {
+            int64_t pending = s_pending_rtc_epoch.exchange(0);
+            if (pending <= 0) {
+                s_rtc_sync_task_running.store(false);
+                // Re-check in case a new SNTP callback arrived just before clearing.
+                if (s_pending_rtc_epoch.load() > 0 &&
+                        !s_rtc_sync_task_running.exchange(true)) {
+                    continue;
+                }
+                break;
+            }
+
+            time_t epoch = static_cast<time_t>(pending);
+            struct tm timeinfo = {};
+            localtime_r(&epoch, &timeinfo);
+            const int year = timeinfo.tm_year + 1900;
+            if (year >= 2024 && year <= 2099) {
+                const board_rtc_time_t rtc_time = {
+                    .year = static_cast<uint16_t>(year),
+                    .month = static_cast<uint8_t>(timeinfo.tm_mon + 1),
+                    .day = static_cast<uint8_t>(timeinfo.tm_mday),
+                    .weekday = static_cast<uint8_t>(timeinfo.tm_wday),
+                    .hour = static_cast<uint8_t>(timeinfo.tm_hour),
+                    .minute = static_cast<uint8_t>(timeinfo.tm_min),
+                    .second = static_cast<uint8_t>(timeinfo.tm_sec),
+                };
+                const esp_err_t ret = board_rtc_set_time(&rtc_time);
+                if (ret == ESP_OK) {
+                    ESP_UTILS_LOGI(
+                        "External RTC updated from SNTP: %04u-%02u-%02u %02u:%02u:%02u",
+                        rtc_time.year, rtc_time.month, rtc_time.day,
+                        rtc_time.hour, rtc_time.minute, rtc_time.second
+                    );
+                } else {
+                    ESP_UTILS_LOGW("Update external RTC from SNTP failed: %s", esp_err_to_name(ret));
+                }
+            }
+        }
+        vTaskDelete(nullptr);
+    }
 
     static void time_sync_notification_cb(struct timeval *tv)
     {
-        (void)tv;
         setenv("TZ", "CST-8", 1);
         tzset();
         s_time_synced = true;
         ESP_UTILS_LOGI("SNTP time synced, timezone CST-8 applied");
+
+        const time_t synced_epoch = (tv != nullptr && tv->tv_sec > 0) ? tv->tv_sec : time(nullptr);
+        if (synced_epoch > 0) {
+            s_pending_rtc_epoch.store(static_cast<int64_t>(synced_epoch));
+            if (!s_rtc_sync_task_running.exchange(true)) {
+                if (xTaskCreate(rtc_sync_task, "rtc_sntp_sync", 3072, nullptr, 3, nullptr) != pdPASS) {
+                    s_rtc_sync_task_running.store(false);
+                    ESP_UTILS_LOGW("Create RTC SNTP sync task failed");
+                }
+            }
+        }
     }
 
     static void start_time_sync_once()
@@ -83,7 +143,7 @@ namespace esp_brookesia::apps
 
     Settings::Settings(bool use_status_bar, bool use_navigation_bar)
         : App("Settings", &img_app_settings, true, use_status_bar, use_navigation_bar),
-          page_root(nullptr), list1(nullptr), active_page(ActivePage::None)
+          page_root(nullptr), list1(nullptr), active_page(ActivePage::None), is_paused(false)
     {
     }
 
@@ -150,7 +210,11 @@ namespace esp_brookesia::apps
     {
         const char *page_name = static_cast<const char *>(user_data);
         Settings *instance = Settings::requestInstance();
-        if (instance != nullptr && instance->_is_running && page_name != nullptr)
+        if (instance != nullptr && instance->_is_running && page_name != nullptr &&
+                !instance->is_paused &&
+                instance->page_root != nullptr &&
+                lv_obj_get_screen(instance->page_root) == lv_scr_act() &&
+                instance->active_page == ActivePage::None)
         {
             instance->open_page(page_name);
         }
@@ -319,6 +383,7 @@ namespace esp_brookesia::apps
     {
         ESP_UTILS_LOGD("Run");
         _is_running = true;
+        is_paused = false;
         active_page = ActivePage::None;
         if (page_root == nullptr)
         {
@@ -330,6 +395,10 @@ namespace esp_brookesia::apps
     bool Settings::back(void)
     {
         ESP_UTILS_LOGD("Back");
+        if (active_page == ActivePage::Wlan)
+        {
+            return WlanPage::requestInstance()->back();
+        }
         if (active_page != ActivePage::None)
         {
             showRootPage();
@@ -347,6 +416,7 @@ namespace esp_brookesia::apps
         lv_async_call_cancel(open_page_async_cb, (void *)"Display");
         lv_async_call_cancel(open_page_async_cb, (void *)"About");
         lv_async_call_cancel(show_root_page_async_cb, this);
+        is_paused = false;
         close_active_page();
         destroy_settings_ui();
         return true;
@@ -368,12 +438,22 @@ namespace esp_brookesia::apps
     bool Settings::pause()
     {
         ESP_UTILS_LOGD("Pause");
+        is_paused = true;
+        if (active_page == ActivePage::Wlan)
+        {
+            WlanPage::requestInstance()->pause();
+        }
         return true;
     }
 
     bool Settings::resume()
     {
         ESP_UTILS_LOGD("Resume");
+        is_paused = false;
+        if (active_page == ActivePage::Wlan)
+        {
+            WlanPage::requestInstance()->resume();
+        }
         return true;
     }
 

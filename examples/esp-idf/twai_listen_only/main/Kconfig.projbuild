@@ -12,4 +12,11 @@ menu "Example Configuration"
         help
             GPIO number for TWAI RX from transceiver.
 
+    config EXAMPLE_TWAI_BITRATE
+        int "TWAI bitrate (bit/s)"
+        range 10000 1000000
+        default 250000
+        help
+            Nominal CAN bitrate. All nodes on the bus must use the same bitrate.
+
 endmenu

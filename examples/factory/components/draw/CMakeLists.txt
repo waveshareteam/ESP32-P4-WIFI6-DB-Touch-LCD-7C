@@ -13,6 +13,9 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         brookesia_core
+    PRIV_REQUIRES
+        board
+        esp_lcd_touch
     WHOLE_ARCHIVE
 )
 

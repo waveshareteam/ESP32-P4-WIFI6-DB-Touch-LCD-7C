@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_idf_version.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "driver/uart.h"
@@ -28,9 +29,8 @@
 #define ECHO_TEST_TXD           (CONFIG_ECHO_RS485_TX_IO)
 #define ECHO_TEST_RXD           (CONFIG_ECHO_RS485_RX_IO)
 
-// DTR for RS485 Half-Duplex Mode manages DE/~RE
-// RTS is managed by the software inside the driver, while DTR is controlled by the hardware directly, which eliminates latency
-#define ECHO_TEST_DTR           (CONFIG_ECHO_RS485_DIRECTION_IO)
+// RS485 transceiver DE/~RE direction control.
+#define ECHO_TEST_DIRECTION     (CONFIG_ECHO_RS485_DIRECTION_IO)
 
 #define BUF_SIZE                (127)
 #define BAUD_RATE               (CONFIG_ECHO_UART_BAUD_RATE)
@@ -82,7 +82,16 @@ static void echo_task(void *arg)
     ESP_LOGI(TAG, "UART set pins, mode and install driver.");
 
     // Set UART pins as per KConfig settings
-    ESP_ERROR_CHECK(uart_set_pin(uart_num, ECHO_TEST_TXD, ECHO_TEST_RXD, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, ECHO_TEST_DTR, UART_PIN_NO_CHANGE));
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    // ESP-IDF 6.x supports hardware direction control through DTR.
+    ESP_ERROR_CHECK(uart_set_pin(uart_num, ECHO_TEST_TXD, ECHO_TEST_RXD,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
+                                 ECHO_TEST_DIRECTION, UART_PIN_NO_CHANGE));
+#else
+    // ESP-IDF 5.5 controls the RS485 direction through RTS.
+    ESP_ERROR_CHECK(uart_set_pin(uart_num, ECHO_TEST_TXD, ECHO_TEST_RXD,
+                                 ECHO_TEST_DIRECTION, UART_PIN_NO_CHANGE));
+#endif
 
     // Set RS485 half duplex mode
     ESP_ERROR_CHECK(uart_set_mode(uart_num, UART_MODE_RS485_HALF_DUPLEX));

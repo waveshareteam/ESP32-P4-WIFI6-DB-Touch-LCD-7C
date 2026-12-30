@@ -18,8 +18,6 @@
 #include "driver/i2c_master.h"
 #include "esp_console.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 static const char *TAG = "cmd_i2ctools";
 
@@ -30,59 +28,12 @@ static const char *TAG = "cmd_i2ctools";
 #if CONFIG_EXAMPLE_I2C_SPEED_400KHZ
 static uint32_t i2c_frequency = I2C_TOOL_FREQ_FAST_HZ;
 #else
-// static uint32_t i2c_frequency = I2C_TOOL_FREQ_STANDARD_HZ;
-static uint32_t i2c_frequency = I2C_TOOL_FREQ_FAST_HZ;
+static uint32_t i2c_frequency = I2C_TOOL_FREQ_STANDARD_HZ;
 #endif
 i2c_master_bus_handle_t tool_bus_handle;
 static i2c_port_t current_i2c_port = I2C_NUM_0;
 static gpio_num_t current_i2c_sda = CONFIG_EXAMPLE_I2C_MASTER_SDA;
 static gpio_num_t current_i2c_scl = CONFIG_EXAMPLE_I2C_MASTER_SCL;
-static TaskHandle_t waveform_task_handle;
-static i2c_master_dev_handle_t waveform_dev_handle;
-static const uint8_t waveform_data[] = { CONFIG_EXAMPLE_I2C_WAVEFORM_DATA };
-
-static void waveform_task(void *arg)
-{
-    (void)arg;
-    while (true) {
-        esp_err_t ret = i2c_master_transmit(waveform_dev_handle, waveform_data,
-                                            sizeof(waveform_data), I2C_TOOL_TIMEOUT_VALUE_MS);
-        if (ret != ESP_OK && ret != ESP_ERR_INVALID_RESPONSE) {
-            ESP_LOGW(TAG, "Waveform transmit failed: %s", esp_err_to_name(ret));
-        }
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_EXAMPLE_I2C_WAVEFORM_INTERVAL_MS));
-    }
-}
-
-void i2ctools_stop_waveform_task(void)
-{
-    if (waveform_task_handle != NULL) {
-        vTaskDelete(waveform_task_handle);
-        waveform_task_handle = NULL;
-    }
-    if (waveform_dev_handle != NULL) {
-        ESP_ERROR_CHECK(i2c_master_bus_rm_device(waveform_dev_handle));
-        waveform_dev_handle = NULL;
-    }
-}
-
-void i2ctools_start_waveform_task(void)
-{
-    if (waveform_dev_handle != NULL) {
-        return;
-    }
-    const i2c_device_config_t waveform_config = {
-        .scl_speed_hz = i2c_frequency,
-        .device_address = CONFIG_EXAMPLE_I2C_WAVEFORM_ADDRESS,
-        .flags.disable_ack_check = true,
-    };
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(tool_bus_handle, &waveform_config, &waveform_dev_handle));
-    if (xTaskCreate(waveform_task, "i2c_waveform", 3072, NULL, 5, &waveform_task_handle) != pdPASS) {
-        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
-    }
-    ESP_LOGI(TAG, "Continuous waveform started: %lu Hz, addr=0x%02x, data=0x%02x",
-             (unsigned long)i2c_frequency, CONFIG_EXAMPLE_I2C_WAVEFORM_ADDRESS, waveform_data[0]);
-}
 
 static bool i2c_frequency_is_supported(uint32_t frequency)
 {
@@ -142,7 +93,6 @@ static int do_i2cconfig_cmd(int argc, char **argv)
     }
 
     // re-init the bus
-    i2ctools_stop_waveform_task();
     esp_err_t ret = i2c_del_master_bus(tool_bus_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Delete current I2C bus failed: %s", esp_err_to_name(ret));
@@ -171,9 +121,7 @@ static int do_i2cconfig_cmd(int argc, char **argv)
             .flags.enable_internal_pullup = true,
         };
         esp_err_t restore_ret = i2c_new_master_bus(&restore_config, &tool_bus_handle);
-        if (restore_ret == ESP_OK) {
-            i2ctools_start_waveform_task();
-        } else {
+        if (restore_ret != ESP_OK) {
             ESP_LOGE(TAG, "Restore previous I2C bus failed: %s", esp_err_to_name(restore_ret));
         }
         ESP_LOGE(TAG, "Create requested I2C bus failed: %s", esp_err_to_name(ret));
@@ -188,7 +136,6 @@ static int do_i2cconfig_cmd(int argc, char **argv)
         i2c_frequency = i2cconfig_args.freq->ival[0];
     }
     ESP_LOGI(TAG, "I2C bus configured at %lu Hz", (unsigned long)i2c_frequency);
-    i2ctools_start_waveform_task();
 
     return 0;
 }
@@ -558,5 +505,4 @@ void register_i2ctools(void)
     register_i2cget();
     register_i2cset();
     register_i2cdump();
-    i2ctools_start_waveform_task();
 }

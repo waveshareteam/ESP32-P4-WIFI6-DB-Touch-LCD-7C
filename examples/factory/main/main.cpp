@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <stdlib.h>
 #include <string>
+#include <time.h>
 #include <iterator>
 #include <new>
 #include <vector>
@@ -23,13 +25,33 @@
 #include "esp_lib_utils.h"
 
 #include "esp_system.h"
+#include "esp_idf_version.h"
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
+#if CONFIG_IDF_TARGET_ESP32P4 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+#include "hal/cache_ll.h"
+#endif
 
 #include "board.h"
 #include "board_wifi.h"
 #include "SettingsStorage.hpp"
 #include "BootLoading.hpp"
+
+#if CONFIG_IDF_TARGET_ESP32P4 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+/*
+ * Workaround for ESP-IDF #19369 (IDFGH-18624) on ESP32-P4 rev >= v3.0:
+ * cache_hal_init() sets l1_dcache_undef_op = CACHE_LL_PRELOAD_ARBITRARY (2,
+ * random arbitration), which can livelock dual-core L1 D-Cache contention and
+ * trigger intermittent Load/Store access faults (e.g. during FreeRTOS startup
+ * when Core 1 spins waiting for Core 0). Revert L1 D-Cache arbitration to the
+ * hardware default (0, round-robin hold until fetch done) before Core 1 starts
+ * secondary init.
+ */
+__attribute__((constructor(101))) static void esp32p4_l1_dcache_safe_arb_init(void)
+{
+    cache_ll_preload_set_strategy(1, CACHE_TYPE_DATA, CACHE_LL_ID_ALL, CACHE_LL_PRELOAD_UNTIL_FETCH_DONE);
+}
+#endif
 
 using namespace esp_brookesia;
 using namespace esp_brookesia::gui;
@@ -53,7 +75,11 @@ struct BootAppGroup {
 static const BootAppGroup BOOT_APP_GROUPS[] = {
     {"Loading application registry...", 65, {"DrawPanel", "Squareline"}},
     {"Loading tools...",                74, {"Calculator", "SpecAnalyzer"}},
-    {"Loading media...",                82, {"MusicPlayer", "Camera", "VideoPlayer"}},
+    {"Loading media...",                82, {"MusicPlayer",
+#ifndef CONFIG_FACTORY_NO_CAMERA
+                                             "Camera",
+#endif
+                                             "VideoPlayer"}},
     {"Loading system applications...",  90, {"UART", "CAN", "Settings", "AIChats"}},
 };
 
@@ -103,6 +129,10 @@ extern "C" void app_main(void)
     ESP_UTILS_CHECK_NULL_EXIT(disp, "Start display failed");
     board_display_backlight_off();
 
+    // Apply CST-8 before loading PCF85063A local time so mktime() computes the
+    // matching UTC epoch and the status bar does not jump by +8 h after SNTP.
+    setenv("TZ", "CST-8", 1);
+    tzset();
     if (board_rtc_sync_system_time() != ESP_OK) {
         ESP_LOGW(ESP_UTILS_LOG_TAG, "Sync system time from RTC failed");
     }

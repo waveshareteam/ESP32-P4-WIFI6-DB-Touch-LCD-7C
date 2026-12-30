@@ -203,7 +203,9 @@ size_t OggDemuxer::Process(const uint8_t* data, size_t size)
         }
 
           case ParseState::PARSE_DATA: {
-            while (ctx_.seg_index < ctx_.seg_count && processed < size) {
+            while (ctx_.seg_index < ctx_.seg_count &&
+                   (processed < size ||
+                    (ctx_.seg_remaining == 0 && ctx_.seg_table[ctx_.seg_index] == 0))) {
                 uint8_t seg_len = ctx_.seg_table[ctx_.seg_index];
 
                 // 检查段数据是否已经部分读取

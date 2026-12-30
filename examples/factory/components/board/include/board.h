@@ -12,7 +12,10 @@
 #include "board_display.h"
 #include "board_leds.h"
 #include "board_rtc.h"
+#include "sdkconfig.h"
+#ifndef CONFIG_FACTORY_NO_CAMERA
 #include "board_camera.h"
+#endif
 #include "board_audio.h"
 #include "board_storage.h"
 #include "board_wifi.h"

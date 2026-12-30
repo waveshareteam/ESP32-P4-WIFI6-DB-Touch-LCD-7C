@@ -8,8 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "esp_err.h"
-#include "freertos/idf_additions.h"
-#include "freertos/projdefs.h"
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_console.h"
@@ -80,13 +78,11 @@ void app_main(void)
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_config, &tool_bus_handle));
 
     register_i2ctools();
-    i2ctools_start_waveform_task();
 
     printf("\n ==============================================================\n");
     printf(" |             Steps to Use i2c-tools                         |\n");
     printf(" |                                                            |\n");
-    printf(" |  1. Continuous I2C waveform starts automatically             |\n");
-    printf(" |  2. Try 'help', check all supported commands               |\n");
+    printf(" |  1. Try 'help', check all supported commands               |\n");
     printf(" |  2. Try 'i2cconfig' to configure your I2C bus              |\n");
     printf(" |  3. Try 'i2cdetect' to scan devices on the bus             |\n");
     printf(" |  4. Try 'i2cget' to get the content of specific register   |\n");

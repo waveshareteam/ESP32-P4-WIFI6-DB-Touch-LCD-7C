@@ -372,13 +372,16 @@ void CanTool::createUi(lv_obj_t *screen, int width, int height)
     _compact_layout = !_landscape && height < 900;
     _narrow_layout = !_landscape && _content_w < 620;
     _root_pad = pad_y;
+    // Leave clearance at the bottom in landscape so the system swipe-up edge
+    // gesture zone does not overlap the transmit input bar.
+    _root_bottom_pad = _landscape ? 24 : pad_y;
     _keyboard_h = height * 40 / 100;
 
     _root = lv_obj_create(screen);
-    lv_obj_set_size(_root, _content_w, height - 2 * pad_y);
+    lv_obj_set_size(_root, _content_w, height - _root_pad - _root_bottom_pad);
     if (_landscape) {
         // Anchored to the top so it can shrink above the keyboard.
-        lv_obj_align(_root, LV_ALIGN_TOP_MID, 0, pad_y);
+        lv_obj_align(_root, LV_ALIGN_TOP_MID, 0, _root_pad);
     } else {
         lv_obj_center(_root);
     }
@@ -2073,9 +2076,9 @@ void CanTool::setKeyboardLayout(bool keyboard_visible)
             lv_obj_remove_flag(_top_bar, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    const int full_h = _layout_h - 2 * _root_pad;
+    const int full_h = _layout_h - _root_pad - _root_bottom_pad;
     lv_obj_set_height(
-        _root, keyboard_visible ? (full_h - _keyboard_h + _root_pad - 8) : full_h
+        _root, keyboard_visible ? (_layout_h - _root_pad - _keyboard_h - 8) : full_h
     );
 }
 
@@ -2280,9 +2283,37 @@ void CanTool::tx_textarea_event_cb(lv_event_t *e)
     const lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t *target = static_cast<lv_obj_t *>(lv_event_get_target(e));
 
-    // CLICKED re-opens the keyboard on a textarea that is still focused;
-    // CANCEL is the keyboard's own close key.
-    if (code == LV_EVENT_FOCUSED || code == LV_EVENT_CLICKED) {
+    // Only open the keyboard on a stationary tap (CLICKED), never on FOCUSED
+    // (which fires on touch-down and gets hijacked by bottom swipe-up gestures).
+    if (code == LV_EVENT_PRESSED) {
+        lv_indev_t *indev = lv_indev_active();
+        if (indev != nullptr) {
+            lv_indev_get_point(indev, &self->_ta_press_point);
+            self->_ta_press_valid = true;
+        } else {
+            self->_ta_press_valid = false;
+        }
+    } else if (code == LV_EVENT_CLICKED) {
+        bool is_swipe = false;
+        if (self->_ta_press_valid) {
+            lv_indev_t *indev = lv_indev_active();
+            if (indev != nullptr) {
+                lv_point_t release_point = {};
+                lv_indev_get_point(indev, &release_point);
+                const int32_t dx = release_point.x - self->_ta_press_point.x;
+                const int32_t dy = release_point.y - self->_ta_press_point.y;
+                if (dx > 16 || dx < -16 || dy > 16 || dy < -16 ||
+                        (self->_layout_h > 0 &&
+                         self->_ta_press_point.y >= self->_layout_h - 24)) {
+                    is_swipe = true;
+                }
+            }
+        }
+        self->_ta_press_valid = false;
+        if (is_swipe) {
+            lv_obj_remove_state(target, LV_STATE_FOCUSED);
+            return;
+        }
         if (self->_keyboard == nullptr) {
             self->createKeyboard();
         }
@@ -2295,8 +2326,15 @@ void CanTool::tx_textarea_event_cb(lv_event_t *e)
         self->setKeyboardLayout(
             target == self->_tx_id_textarea || target == self->_tx_data_textarea
         );
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        self->_ta_press_valid = false;
+        if (self->_keyboard == nullptr ||
+                lv_obj_has_flag(self->_keyboard, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_remove_state(target, LV_STATE_FOCUSED);
+        }
     } else if (code == LV_EVENT_DEFOCUSED || code == LV_EVENT_READY ||
                code == LV_EVENT_CANCEL) {
+        self->_ta_press_valid = false;
         self->hideKeyboard();
     } else if (code == LV_EVENT_VALUE_CHANGED &&
                target == self->_tx_data_textarea) {

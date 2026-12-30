@@ -4,7 +4,6 @@
 
 #define ESP_UTILS_LOG_TAG "BS:WlanPage"
 #include "esp_lib_utils.h"
-#include "esp_wifi.h"
 
 #include <algorithm>
 #include <string.h>
@@ -21,16 +20,112 @@ namespace esp_brookesia::apps
         constexpr intptr_t DIALOG_ACTION_DISMISS = 0;
         constexpr intptr_t DIALOG_ACTION_FORGET = 1;
         constexpr lv_coord_t DIALOG_MAX_WIDTH = 560;
-        constexpr lv_coord_t INLINE_SPINNER_SIZE = 24;
+        constexpr lv_coord_t WIFI_WAVE_ICON_SIZE = 32;
+        constexpr uint32_t WIFI_WAVE_PERIOD_MS = 1400;
+        constexpr uint32_t REFRESH_SPIN_PERIOD_MS = 1200;
+        constexpr lv_coord_t SCAN_BAR_HEIGHT = 4;
+        constexpr uint32_t SCAN_BAR_PERIOD_MS = 1350;
 
-        lv_obj_t *create_inline_spinner(lv_obj_t *parent)
+        void wifi_wave_anim_exec_cb(void *var, int32_t value)
         {
-            lv_obj_t *spinner = lv_spinner_create(parent);
-            lv_obj_set_size(spinner, INLINE_SPINNER_SIZE, INLINE_SPINNER_SIZE);
-            lv_obj_set_style_arc_width(spinner, 3, LV_PART_MAIN);
-            lv_obj_set_style_arc_width(spinner, 3, LV_PART_INDICATOR);
-            lv_obj_set_style_arc_color(spinner, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_INDICATOR);
-            return spinner;
+            auto *img = static_cast<lv_obj_t *>(var);
+            const lv_image_dsc_t *target = &wifi_4;
+            lv_opa_t opa = LV_OPA_COVER;
+
+            if (value < 22) {
+                target = &wifi_1;
+            } else if (value < 44) {
+                target = &wifi_2;
+            } else if (value < 66) {
+                target = &wifi_3;
+            } else if (value < 86) {
+                target = &wifi_4;
+            } else {
+                target = &wifi_4;
+                // Smoothly fade down toward the dim base silhouette before restarting from wifi_1.
+                const int32_t fade_step = value - 86;
+                opa = static_cast<lv_opa_t>(LV_OPA_COVER - (fade_step * (LV_OPA_COVER - LV_OPA_20)) / 14);
+            }
+
+            if (lv_image_get_src(img) != target) {
+                lv_image_set_src(img, target);
+            }
+            if (lv_obj_get_style_image_opa(img, LV_PART_MAIN) != opa) {
+                lv_obj_set_style_image_opa(img, opa, LV_PART_MAIN);
+            }
+        }
+
+        void refresh_icon_rot_exec_cb(void *var, int32_t angle)
+        {
+            lv_obj_set_style_transform_rotation(static_cast<lv_obj_t *>(var), angle, LV_PART_MAIN);
+        }
+
+        void scan_bar_anim_exec_cb(void *var, int32_t progress)
+        {
+            auto *indicator = static_cast<lv_obj_t *>(var);
+            lv_obj_t *track = lv_obj_get_parent(indicator);
+            if (track == nullptr) {
+                return;
+            }
+            const int32_t track_w = lv_obj_get_width(track);
+            if (track_w <= 0) {
+                return;
+            }
+
+            // Indeterminate sliding bar matching Scheme D:
+            // 0%: left -38%, width 34% -> 50%: left 32%, width 46% -> 100%: left 105%, width 28%.
+            int32_t left_pct = 0;
+            int32_t width_pct = 34;
+            if (progress <= 500) {
+                left_pct = -38 + (70 * progress) / 500;
+                width_pct = 34 + (12 * progress) / 500;
+            } else {
+                const int32_t p = progress - 500;
+                left_pct = 32 + (73 * p) / 500;
+                width_pct = 46 - (18 * p) / 500;
+            }
+
+            lv_obj_set_width(indicator, (track_w * width_pct) / 100);
+            lv_obj_set_x(indicator, (track_w * left_pct) / 100);
+        }
+
+        lv_obj_t *create_wifi_wave_indicator(lv_obj_t *parent)
+        {
+            lv_obj_t *container = lv_obj_create(parent);
+            lv_obj_remove_style_all(container);
+            lv_obj_set_size(container, WIFI_WAVE_ICON_SIZE, WIFI_WAVE_ICON_SIZE);
+            lv_obj_remove_flag(container, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(container, LV_OBJ_FLAG_SCROLLABLE);
+
+            const lv_color_t accent = lv_color_hex(settings_ui::COLOR_ACCENT);
+
+            // Dim full-signal silhouette so unlit arcs stay subtly visible.
+            lv_obj_t *base = lv_image_create(container);
+            lv_image_set_src(base, &wifi_4);
+            lv_obj_set_style_image_recolor(base, accent, LV_PART_MAIN);
+            lv_obj_set_style_image_recolor_opa(base, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_image_opa(base, LV_OPA_20, LV_PART_MAIN);
+            lv_obj_center(base);
+
+            // Active wave cycling wifi_1 -> wifi_2 -> wifi_3 -> wifi_4.
+            lv_obj_t *wave = lv_image_create(container);
+            lv_image_set_src(wave, &wifi_1);
+            lv_obj_set_style_image_recolor(wave, accent, LV_PART_MAIN);
+            lv_obj_set_style_image_recolor_opa(wave, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_image_opa(wave, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_center(wave);
+
+            lv_anim_t anim;
+            lv_anim_init(&anim);
+            lv_anim_set_var(&anim, wave);
+            lv_anim_set_values(&anim, 0, 100);
+            lv_anim_set_duration(&anim, WIFI_WAVE_PERIOD_MS);
+            lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_set_path_cb(&anim, lv_anim_path_linear);
+            lv_anim_set_exec_cb(&anim, wifi_wave_anim_exec_cb);
+            lv_anim_start(&anim);
+
+            return container;
         }
 
         // Dim a control and ignore touches. LV_STATE_DISABLED is avoided because the theme's disabled
@@ -74,6 +169,24 @@ namespace esp_brookesia::apps
             memcpy(dst, src, len);
             dst[len] = '\0';
         }
+
+        bool is_unsupported_auth_mode(wifi_auth_mode_t authmode)
+        {
+            switch (authmode) {
+            case WIFI_AUTH_WEP:
+            case WIFI_AUTH_WPA_ENTERPRISE:
+            case WIFI_AUTH_WPA2_ENTERPRISE:
+            case WIFI_AUTH_WPA3_ENTERPRISE:
+            case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
+            case WIFI_AUTH_WPA3_ENT_192:
+            case WIFI_AUTH_WAPI_PSK:
+            case WIFI_AUTH_OWE:
+            case WIFI_AUTH_DPP:
+                return true;
+            default:
+                return false;
+            }
+        }
     } // namespace
 
     WlanPage *WlanPage::_instance = nullptr;
@@ -103,6 +216,15 @@ namespace esp_brookesia::apps
         }
 
         subscribeEvents();
+        page_paused = false;
+        pending_events.store(0);
+        target_disconnect_count.store(0);
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            scan_records.clear();
+            scan_error = ESP_OK;
+            target_connecting_ssid[0] = '\0';
+        }
         createUi();
 
         ui_timer = lv_timer_create(ui_timer_cb, UI_POLL_PERIOD_MS, this);
@@ -123,6 +245,15 @@ namespace esp_brookesia::apps
     {
         ESP_UTILS_LOGI("WlanPage Back");
 
+        if (dialog != nullptr) {
+            closeDialog(false);
+            return true;
+        }
+        if (ui_state == UiState::Password) {
+            setUiState(UiState::Idle);
+            return true;
+        }
+
         Settings::requestInstance()->showRootPage();
         return true;
     }
@@ -141,11 +272,93 @@ namespace esp_brookesia::apps
             esp_wifi_service_scan_remove_cb(scan_handle, wifi_scan_done_cb);
         }
 
+        // If the user leaves while a newly entered, unverified password is still connecting, roll
+        // back the saved profile so wrong credentials are not left at high priority in NVS.
+        // An already-saved profile can safely finish connecting in the background.
+        if (ui_state == UiState::Connecting && !connecting_with_saved_profile && connecting_ssid[0] != '\0') {
+            board_wifi_link_t link = {};
+            board_wifi_service_get_link(&link);
+            const bool already_connected = (link.state == BOARD_WIFI_LINK_GOT_IP) &&
+                                           (strcmp(link.ssid, connecting_ssid) == 0);
+            if (!already_connected) {
+                ESP_UTILS_LOGW("Closing WLAN page during active connect to %s, rolling back", connecting_ssid);
+                rollbackConnectingProfile(true);
+            }
+        }
+
         destroyUi();
+        page_paused = false;
+        pending_events.store(0);
+        target_disconnect_count.store(0);
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            scan_records.clear();
+            scan_error = ESP_OK;
+            target_connecting_ssid[0] = '\0';
+        }
         memset(wifi_pwd, 0, sizeof(wifi_pwd));
+        memset(connecting_ssid, 0, sizeof(connecting_ssid));
+        memset(forget_target_ssid, 0, sizeof(forget_target_ssid));
         memset(&previous_profile, 0, sizeof(previous_profile));
+        ignore_next_disconnect = false;
+        restore_profile_on_fail = false;
+        connecting_with_saved_profile = false;
+        connecting_is_open = false;
         ui_state = UiState::Off;
         scan_deferred = false;
+        return true;
+    }
+
+    bool WlanPage::pause()
+    {
+        ESP_UTILS_LOGI("WlanPage Pause");
+        page_paused = true;
+
+        if (ui_timer != nullptr) {
+            lv_timer_pause(ui_timer);
+        }
+
+        esp_wifi_service_scan_handle_t scan_handle = board_wifi_service_get_scan_handle();
+        if (scan_handle != nullptr) {
+            esp_wifi_service_scan_remove_cb(scan_handle, wifi_scan_done_cb);
+        }
+        scan_deferred = false;
+
+        if (ui_state == UiState::Scanning) {
+            setUiState(UiState::Idle);
+        }
+        return true;
+    }
+
+    bool WlanPage::resume()
+    {
+        ESP_UTILS_LOGI("WlanPage Resume");
+        page_paused = false;
+
+        if (ui_timer != nullptr) {
+            lv_timer_resume(ui_timer);
+        }
+
+        if (page_root == nullptr) {
+            return true;
+        }
+
+        if (!board_wifi_service_is_enabled()) {
+            if (ui_state != UiState::Off) {
+                setUiState(UiState::Off);
+            }
+            return true;
+        }
+
+        if (ui_state == UiState::Off) {
+            setUiState(UiState::Idle);
+        } else if (ui_state == UiState::Idle) {
+            board_wifi_link_t link = {};
+            board_wifi_service_get_link(&link);
+            if (link.state != rendered_link.state || strcmp(link.ssid, rendered_link.ssid) != 0) {
+                rebuildList();
+            }
+        }
         return true;
     }
 
@@ -172,9 +385,19 @@ namespace esp_brookesia::apps
 
         page_root = settings_ui::create_page(lv_scr_act(), Settings::requestInstance()->getContentTopInset());
         lv_obj_t *back_btn = settings_ui::create_header(page_root, "WLAN", [](lv_event_t *e) {
-            (void)e;
-            Settings::showRootPageAsync();
-        });
+            lv_async_call([](void *param) {
+                auto *page = static_cast<WlanPage *>(param);
+                if (page == nullptr || page->page_root == nullptr || page->page_paused ||
+                    lv_obj_get_screen(page->page_root) != lv_scr_act()) {
+                    return;
+                }
+                if (page->ui_state == UiState::Password) {
+                    page->setUiState(UiState::Idle);
+                } else {
+                    Settings::requestInstance()->showRootPage();
+                }
+            }, lv_event_get_user_data(e));
+        }, this);
 
         lv_obj_t *header = (back_btn != nullptr) ? lv_obj_get_parent(back_btn) : nullptr;
         if (header != nullptr) {
@@ -189,11 +412,35 @@ namespace esp_brookesia::apps
             lv_obj_set_style_bg_opa(refresh_btn, LV_OPA_COVER, LV_STATE_PRESSED);
             lv_obj_add_event_cb(refresh_btn, refresh_event_cb, LV_EVENT_CLICKED, this);
 
-            lv_obj_t *refresh_icon = lv_label_create(refresh_btn);
+            refresh_icon = lv_label_create(refresh_btn);
             lv_label_set_text(refresh_icon, LV_SYMBOL_REFRESH);
             lv_obj_set_style_text_font(refresh_icon, &lv_font_montserrat_26, LV_PART_MAIN);
             lv_obj_set_style_text_color(refresh_icon, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
+            lv_obj_set_style_transform_pivot_x(refresh_icon, lv_pct(50), LV_PART_MAIN);
+            lv_obj_set_style_transform_pivot_y(refresh_icon, lv_pct(50), LV_PART_MAIN);
             lv_obj_center(refresh_icon);
+
+            // Indeterminate scanning progress bar along the bottom edge of the header (Scheme D).
+            scan_bar_track = lv_obj_create(header);
+            lv_obj_remove_style_all(scan_bar_track);
+            lv_obj_set_size(scan_bar_track, lv_pct(100), SCAN_BAR_HEIGHT);
+            lv_obj_align(scan_bar_track, LV_ALIGN_BOTTOM_MID, 0, 0);
+            lv_obj_set_style_bg_color(scan_bar_track, lv_color_hex(settings_ui::COLOR_SURFACE), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(scan_bar_track, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_remove_flag(scan_bar_track, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(scan_bar_track, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(scan_bar_track, LV_OBJ_FLAG_HIDDEN);
+
+            scan_bar_indicator = lv_obj_create(scan_bar_track);
+            lv_obj_remove_style_all(scan_bar_indicator);
+            lv_obj_set_size(scan_bar_indicator, lv_pct(34), lv_pct(100));
+            lv_obj_set_style_radius(scan_bar_indicator, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(scan_bar_indicator, lv_color_hex(0x0077AA), LV_PART_MAIN);
+            lv_obj_set_style_bg_grad_color(scan_bar_indicator, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
+            lv_obj_set_style_bg_grad_dir(scan_bar_indicator, LV_GRAD_DIR_HOR, LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(scan_bar_indicator, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_remove_flag(scan_bar_indicator, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(scan_bar_indicator, LV_OBJ_FLAG_SCROLLABLE);
         }
 
         settings_ui::init_list_styles(style_list, style_list_btn, style_list_text, style_list_btn_pressed);
@@ -242,7 +489,7 @@ namespace esp_brookesia::apps
 
         lv_textarea_set_one_line(ta, true);
         lv_textarea_set_password_mode(ta, true);
-        lv_textarea_set_max_length(ta, sizeof(wifi_pwd) - 1);
+        lv_textarea_set_max_length(ta, 63);
         lv_textarea_set_password_show_time(ta, 1500);
         lv_textarea_set_placeholder_text(ta, "Enter password...");
         lv_obj_set_style_bg_color(ta, lv_color_hex(settings_ui::COLOR_SURFACE), LV_PART_MAIN);
@@ -256,6 +503,7 @@ namespace esp_brookesia::apps
         lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, LV_PART_TEXTAREA_PLACEHOLDER);
         lv_obj_set_style_bg_color(ta, lv_color_white(), LV_PART_CURSOR);
         lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_CURSOR);
+        lv_obj_add_event_cb(ta, kb_event_cb, LV_EVENT_READY, this);
 
         kb = lv_keyboard_create(page_root);
         lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
@@ -290,6 +538,9 @@ namespace esp_brookesia::apps
         list1 = nullptr;
         wlan_switch = nullptr;
         refresh_btn = nullptr;
+        refresh_icon = nullptr;
+        scan_bar_track = nullptr;
+        scan_bar_indicator = nullptr;
         dialog = nullptr;
         dialog_footer = nullptr;
         password_title = nullptr;
@@ -305,7 +556,9 @@ namespace esp_brookesia::apps
     void WlanPage::setUiState(UiState state)
     {
         ui_state = state;
-        if (state != UiState::Scanning) {
+        if (state == UiState::Scanning) {
+            scan_start_tick = lv_tick_get();
+        } else {
             scan_deferred = false;
         }
         if (page_root == nullptr) {
@@ -334,9 +587,46 @@ namespace esp_brookesia::apps
                 lv_obj_add_flag(refresh_btn, LV_OBJ_FLAG_HIDDEN);
             }
             if (state == UiState::Scanning) {
-                lv_obj_add_state(refresh_btn, LV_STATE_DISABLED);
+                lv_obj_remove_flag(refresh_btn, LV_OBJ_FLAG_CLICKABLE);
+                if (refresh_icon != nullptr) {
+                    lv_obj_set_style_text_color(refresh_icon, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
+                    lv_anim_delete(refresh_icon, refresh_icon_rot_exec_cb);
+                    lv_anim_t anim;
+                    lv_anim_init(&anim);
+                    lv_anim_set_var(&anim, refresh_icon);
+                    lv_anim_set_values(&anim, 0, 3600);
+                    lv_anim_set_duration(&anim, REFRESH_SPIN_PERIOD_MS);
+                    lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+                    lv_anim_set_path_cb(&anim, lv_anim_path_linear);
+                    lv_anim_set_exec_cb(&anim, refresh_icon_rot_exec_cb);
+                    lv_anim_start(&anim);
+                }
             } else {
-                lv_obj_remove_state(refresh_btn, LV_STATE_DISABLED);
+                lv_obj_add_flag(refresh_btn, LV_OBJ_FLAG_CLICKABLE);
+                if (refresh_icon != nullptr) {
+                    lv_anim_delete(refresh_icon, refresh_icon_rot_exec_cb);
+                    lv_obj_set_style_transform_rotation(refresh_icon, 0, LV_PART_MAIN);
+                    lv_obj_set_style_text_color(refresh_icon, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
+                }
+            }
+        }
+
+        if (scan_bar_track != nullptr && scan_bar_indicator != nullptr) {
+            if (state == UiState::Scanning) {
+                lv_obj_remove_flag(scan_bar_track, LV_OBJ_FLAG_HIDDEN);
+                lv_anim_delete(scan_bar_indicator, scan_bar_anim_exec_cb);
+                lv_anim_t anim;
+                lv_anim_init(&anim);
+                lv_anim_set_var(&anim, scan_bar_indicator);
+                lv_anim_set_values(&anim, 0, 1000);
+                lv_anim_set_duration(&anim, SCAN_BAR_PERIOD_MS);
+                lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+                lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+                lv_anim_set_exec_cb(&anim, scan_bar_anim_exec_cb);
+                lv_anim_start(&anim);
+            } else {
+                lv_anim_delete(scan_bar_indicator, scan_bar_anim_exec_cb);
+                lv_obj_add_flag(scan_bar_track, LV_OBJ_FLAG_HIDDEN);
             }
         }
 
@@ -384,7 +674,7 @@ namespace esp_brookesia::apps
         lv_label_set_text(status, text);
         lv_obj_set_style_text_font(status, &lv_font_montserrat_20, LV_PART_MAIN);
         lv_obj_set_style_text_color(status, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_MAIN);
-        create_inline_spinner(row);
+        create_wifi_wave_indicator(row);
     }
 
     void WlanPage::rebuildList()
@@ -431,9 +721,19 @@ namespace esp_brookesia::apps
 
         // Previous results stay visible while a new scan runs, so say that one is in progress.
         if (scanning) {
-            lv_obj_t *hint = lv_list_add_text(list1, scan_deferred ? "Waiting for connection to finish..." : "Scanning...");
-            lv_obj_add_style(hint, &style_list_text, LV_PART_MAIN);
-            wifi_btns.push_back(hint);
+            lv_obj_t *scan_row = addListRow(scan_deferred ? "Waiting for connection to finish..." : "Scanning...");
+            lv_obj_remove_flag(scan_row, LV_OBJ_FLAG_CLICKABLE);
+            if (lv_obj_t *label = settings_ui::get_button_label(scan_row); label != nullptr) {
+                lv_obj_set_style_text_font(label, &lv_font_montserrat_20, LV_PART_MAIN);
+                lv_obj_set_style_text_color(label, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_MAIN);
+            }
+            if (!scan_deferred) {
+                lv_obj_t *badge = lv_label_create(scan_row);
+                lv_label_set_text(badge, "Searching");
+                lv_obj_set_style_text_font(badge, &lv_font_montserrat_20, LV_PART_MAIN);
+                lv_obj_set_style_text_color(badge, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
+            }
+            wifi_btns.push_back(scan_row);
         }
 
         size_t shown = 0;
@@ -462,9 +762,10 @@ namespace esp_brookesia::apps
             wifi_btns.push_back(hint);
         }
 
-        // Rebuilding recreates every row; keep the user's place in the list.
+        // Rebuilding recreates every row; keep the user's place in the list, except while
+        // connecting so the "Connecting..." row at the top is always visible.
         lv_obj_update_layout(list1);
-        lv_obj_scroll_to_y(list1, scroll_y, LV_ANIM_OFF);
+        lv_obj_scroll_to_y(list1, connecting ? 0 : scroll_y, LV_ANIM_OFF);
     }
 
     void WlanPage::showPasswordInput(const ApInfo &ap)
@@ -585,6 +886,7 @@ namespace esp_brookesia::apps
 
     void WlanPage::closeDialog(bool async)
     {
+        forget_target_ssid[0] = '\0';
         if (dialog == nullptr) {
             return;
         }
@@ -608,17 +910,22 @@ namespace esp_brookesia::apps
     {
         board_wifi_link_t link = {};
         board_wifi_service_get_link(&link);
-        if (link.state != BOARD_WIFI_LINK_ASSOCIATED && link.state != BOARD_WIFI_LINK_GOT_IP) {
+        if ((link.state != BOARD_WIFI_LINK_ASSOCIATED && link.state != BOARD_WIFI_LINK_GOT_IP) ||
+            link.ssid[0] == '\0') {
             return;
         }
 
         createDialog(link.ssid, "Forget this network? The saved password will be removed.");
+        strlcpy(forget_target_ssid, link.ssid, sizeof(forget_target_ssid));
         addDialogButton("Cancel", DIALOG_ACTION_DISMISS, false);
         addDialogButton("Forget", DIALOG_ACTION_FORGET, true);
     }
 
     void WlanPage::requestScan()
     {
+        if (page_paused) {
+            return;
+        }
         if (link_is_joining()) {
             if (!scan_deferred) {
                 ESP_UTILS_LOGI("Wi-Fi is connecting, defer scan until the attempt finishes");
@@ -636,7 +943,9 @@ namespace esp_brookesia::apps
         if (scan_handle != nullptr) {
             ret = esp_wifi_service_scan_request(scan_handle, nullptr, wifi_scan_done_cb, this);
         }
-        if (ret != ESP_OK) {
+        if (ret == ESP_OK) {
+            scan_start_tick = lv_tick_get();
+        } else {
             ESP_UTILS_LOGW("Request Wi-Fi scan failed: %s", esp_err_to_name(ret));
             if (ui_state == UiState::Scanning) {
                 setUiState(UiState::Idle);
@@ -644,7 +953,7 @@ namespace esp_brookesia::apps
         }
     }
 
-    void WlanPage::startConnect(const ApInfo &ap, const char *password)
+    void WlanPage::startConnect(const ApInfo &ap, const char *password, bool using_saved_profile)
     {
         esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
         if (profile_mgr == nullptr) {
@@ -655,21 +964,48 @@ namespace esp_brookesia::apps
 
         strlcpy(connecting_ssid, ap.ssid, sizeof(connecting_ssid));
         strlcpy(wifi_pwd, password ? password : "", sizeof(wifi_pwd));
+        connecting_with_saved_profile = using_saved_profile;
+        connecting_is_open = (ap.authmode == WIFI_AUTH_OPEN);
 
         // Remember an existing profile so a failed attempt with a new password can be rolled back.
-        restore_profile_on_fail =
-            esp_wifi_service_profile_mgr_get(profile_mgr, connecting_ssid, &previous_profile) == ESP_OK;
+        // If we are retrying a previously saved profile and it fails, delete it instead so the user
+        // will be prompted for the updated password on the next tap.
+        restore_profile_on_fail = !using_saved_profile &&
+            (esp_wifi_service_profile_mgr_get(profile_mgr, connecting_ssid, &previous_profile) == ESP_OK);
+
+        bool was_associated_same = false;
+        bool was_connecting = false;
+        bool was_connecting_same = false;
         {
             board_wifi_link_t link = {};
             board_wifi_service_get_link(&link);
-            // Reconnecting to the current SSID first disconnects from it; that event is not a failure.
-            ignore_next_disconnect = (link.state == BOARD_WIFI_LINK_ASSOCIATED ||
-                                      link.state == BOARD_WIFI_LINK_GOT_IP) &&
-                                     strcmp(link.ssid, connecting_ssid) == 0;
+            const bool same_ssid = (strcmp(link.ssid, connecting_ssid) == 0);
+            was_associated_same = (link.state == BOARD_WIFI_LINK_ASSOCIATED ||
+                                   link.state == BOARD_WIFI_LINK_GOT_IP) && same_ssid;
+            was_connecting = (link.state == BOARD_WIFI_LINK_CONNECTING);
+            was_connecting_same = was_connecting && same_ssid;
         }
+
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            strlcpy(target_connecting_ssid, connecting_ssid, sizeof(target_connecting_ssid));
+        }
+        target_disconnect_count.store(0);
         pending_events.fetch_and(~(PENDING_CONNECTED | PENDING_DISCONNECTED | PENDING_GOT_IP | PENDING_CONNECT_FAILED));
 
-        ESP_UTILS_LOGI("Connect to SSID: %s", connecting_ssid);
+        bool aborted_same_connecting = false;
+        if (was_connecting) {
+            // Abort an in-flight background auto-connect so esp_wifi_connect() does not collide
+            // with ST_CONNECTING on the co-processor.
+            esp_err_t disc_ret = board_wifi_disconnect();
+            aborted_same_connecting = was_connecting_same && (disc_ret == ESP_OK);
+        }
+
+        // Reconnecting to the current SSID (or aborting an in-flight attempt to it) first
+        // disconnects from it; that event is not a failure.
+        ignore_next_disconnect = was_associated_same || aborted_same_connecting;
+
+        ESP_UTILS_LOGI("Connect to SSID: %s (%s)", connecting_ssid, using_saved_profile ? "saved" : "manual");
         setUiState(UiState::Connecting);
         connect_start_tick = lv_tick_get();
 
@@ -681,39 +1017,62 @@ namespace esp_brookesia::apps
         }
     }
 
+    void WlanPage::rollbackConnectingProfile(bool abort_attempt)
+    {
+        esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
+        if (profile_mgr != nullptr && connecting_ssid[0] != '\0') {
+            // Do not keep retrying credentials that failed (or were never verified).
+            if (restore_profile_on_fail) {
+                (void)esp_wifi_service_profile_mgr_add(profile_mgr, &previous_profile);
+            } else {
+                (void)esp_wifi_service_profile_mgr_delete(profile_mgr, connecting_ssid);
+            }
+        }
+        if (abort_attempt) {
+            // The driver may still be trying the aborted credentials.
+            (void)board_wifi_disconnect();
+        }
+        // Let the selector fall back to other saved networks.
+        esp_err_t ret = board_wifi_service_request_reeval();
+        if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
+            ESP_UTILS_LOGW("Request Wi-Fi re-evaluation failed: %s", esp_err_to_name(ret));
+        }
+    }
+
     void WlanPage::finishConnect(bool success, bool abort_attempt)
     {
         if (success) {
             ESP_UTILS_LOGI("Connected to SSID: %s", connecting_ssid);
         } else {
             ESP_UTILS_LOGW("Connect to SSID %s failed", connecting_ssid);
+            rollbackConnectingProfile(abort_attempt);
 
-            esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
-            if (profile_mgr != nullptr) {
-                // Do not keep retrying credentials that never worked.
-                if (restore_profile_on_fail) {
-                    (void)esp_wifi_service_profile_mgr_add(profile_mgr, &previous_profile);
-                } else {
-                    (void)esp_wifi_service_profile_mgr_delete(profile_mgr, connecting_ssid);
-                }
+            char text[128];
+            if (connecting_is_open) {
+                snprintf(text, sizeof(text),
+                         "Unable to connect to %s. Please try again.",
+                         connecting_ssid);
+            } else if (connecting_with_saved_profile) {
+                snprintf(text, sizeof(text),
+                         "Unable to connect to %s with the saved password. Tap it again to enter a new password.",
+                         connecting_ssid);
+            } else {
+                snprintf(text, sizeof(text),
+                         "Unable to connect to %s. Check the password and try again.",
+                         connecting_ssid);
             }
-            if (abort_attempt) {
-                // The driver may still be trying the old credentials.
-                (void)esp_wifi_disconnect();
-            }
-            // Let the selector fall back to other saved networks.
-            esp_err_t ret = board_wifi_service_request_reeval();
-            if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
-                ESP_UTILS_LOGW("Request Wi-Fi re-evaluation failed: %s", esp_err_to_name(ret));
-            }
-
-            char text[96];
-            snprintf(text, sizeof(text), "Unable to connect to %s. Check the password and try again.", connecting_ssid);
             showMessage("Connection failed", text);
         }
 
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            target_connecting_ssid[0] = '\0';
+        }
+        target_disconnect_count.store(0);
         memset(&previous_profile, 0, sizeof(previous_profile));
         restore_profile_on_fail = false;
+        connecting_with_saved_profile = false;
+        connecting_is_open = false;
         ignore_next_disconnect = false;
         connecting_ssid[0] = '\0';
         setUiState(UiState::Idle);
@@ -721,23 +1080,30 @@ namespace esp_brookesia::apps
 
     void WlanPage::forgetConnectedNetwork()
     {
-        board_wifi_link_t link = {};
-        board_wifi_service_get_link(&link);
-        if (link.state != BOARD_WIFI_LINK_ASSOCIATED && link.state != BOARD_WIFI_LINK_GOT_IP) {
+        if (forget_target_ssid[0] == '\0') {
             return;
         }
-        const char *current_ssid = link.ssid;
+
+        char target_ssid[33];
+        strlcpy(target_ssid, forget_target_ssid, sizeof(target_ssid));
+        forget_target_ssid[0] = '\0';
 
         esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
         if (profile_mgr != nullptr) {
-            esp_err_t ret = esp_wifi_service_profile_mgr_delete(profile_mgr, current_ssid);
+            esp_err_t ret = esp_wifi_service_profile_mgr_delete(profile_mgr, target_ssid);
             if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
                 ESP_UTILS_LOGW("Delete Wi-Fi profile failed: %s", esp_err_to_name(ret));
             }
         }
-        ESP_UTILS_LOGI("Forget SSID: %s", current_ssid);
-        // The selector re-evaluates the remaining profiles after the disconnect event.
-        (void)esp_wifi_disconnect();
+        ESP_UTILS_LOGI("Forget SSID: %s", target_ssid);
+
+        board_wifi_link_t link = {};
+        board_wifi_service_get_link(&link);
+        if ((link.state == BOARD_WIFI_LINK_ASSOCIATED || link.state == BOARD_WIFI_LINK_GOT_IP) &&
+            strcmp(link.ssid, target_ssid) == 0) {
+            // The selector re-evaluates the remaining profiles after the disconnect event.
+            (void)board_wifi_disconnect();
+        }
     }
 
     void WlanPage::applyScanRecords()
@@ -748,13 +1114,21 @@ namespace esp_brookesia::apps
             std::lock_guard<std::mutex> lock(shared_mutex);
             records.swap(scan_records);
             scan_err = scan_error;
+            scan_error = ESP_OK;
         }
         if (scan_err != ESP_OK) {
             ESP_UTILS_LOGW("Wi-Fi scan failed: %s", esp_err_to_name(scan_err));
+            return;
         }
 
-        // Keep the strongest entry per SSID.
-        std::vector<ApInfo> results;
+        struct ScanEntry {
+            ApInfo ap;
+            int effective_rssi;
+        };
+
+        // Keep the strongest entry per SSID, applying a 5 GHz boost for ranking so 5 GHz APs
+        // are not crowded out by 2.4 GHz APs while preserving actual RSSI for icon display.
+        std::vector<ScanEntry> entries;
         for (const wifi_ap_record_t &record : records) {
             if (record.ssid[0] == '\0') {
                 continue;
@@ -763,21 +1137,36 @@ namespace esp_brookesia::apps
             copy_ssid(ap.ssid, sizeof(ap.ssid), record.ssid, strnlen((const char *)record.ssid, sizeof(record.ssid)));
             ap.rssi = record.rssi;
             ap.authmode = record.authmode;
+            const int effective_rssi = static_cast<int>(ap.rssi) + (record.primary > 14 ? 6 : 0);
 
-            auto it = std::find_if(results.begin(), results.end(), [&ap](const ApInfo &item) {
-                return strcmp(item.ssid, ap.ssid) == 0;
+            auto it = std::find_if(entries.begin(), entries.end(), [&ap](const ScanEntry &item) {
+                return strcmp(item.ap.ssid, ap.ssid) == 0;
             });
-            if (it == results.end()) {
-                results.push_back(ap);
-            } else if (ap.rssi > it->rssi) {
-                *it = ap;
+            if (it == entries.end()) {
+                entries.push_back({ap, effective_rssi});
+            } else {
+                if (effective_rssi > it->effective_rssi) {
+                    it->effective_rssi = effective_rssi;
+                }
+                if (ap.rssi > it->ap.rssi) {
+                    it->ap = ap;
+                }
             }
         }
-        std::sort(results.begin(), results.end(), [](const ApInfo &a, const ApInfo &b) {
-            return a.rssi > b.rssi;
+        std::sort(entries.begin(), entries.end(), [](const ScanEntry &a, const ScanEntry &b) {
+            if (a.effective_rssi != b.effective_rssi) {
+                return a.effective_rssi > b.effective_rssi;
+            }
+            return a.ap.rssi > b.ap.rssi;
         });
-        if (results.size() > MAX_AP_NUM) {
-            results.resize(MAX_AP_NUM);
+        if (entries.size() > MAX_AP_NUM) {
+            entries.resize(MAX_AP_NUM);
+        }
+
+        std::vector<ApInfo> results;
+        results.reserve(entries.size());
+        for (const ScanEntry &entry : entries) {
+            results.push_back(entry.ap);
         }
         ESP_UTILS_LOGI("Wi-Fi scan done: %u records, %u networks",
                        static_cast<unsigned>(records.size()), static_cast<unsigned>(results.size()));
@@ -791,7 +1180,9 @@ namespace esp_brookesia::apps
         if (scan_deferred && ui_state == UiState::Scanning && !link_is_joining()) {
             requestScan();
             // The hint changes from "Waiting..." to "Scanning..."; the link check below may not rebuild.
-            rebuildList();
+            if (ui_state == UiState::Scanning) {
+                rebuildList();
+            }
         }
 
         if (events & PENDING_SCAN_DONE) {
@@ -803,25 +1194,31 @@ namespace esp_brookesia::apps
             }
         }
 
+        if (ui_state == UiState::Scanning && lv_tick_elaps(scan_start_tick) > SCAN_TIMEOUT_MS) {
+            ESP_UTILS_LOGW("Wi-Fi scan timed out");
+            esp_wifi_service_scan_handle_t scan_handle = board_wifi_service_get_scan_handle();
+            if (scan_handle != nullptr) {
+                esp_wifi_service_scan_remove_cb(scan_handle, wifi_scan_done_cb);
+            }
+            scan_deferred = false;
+            setUiState(UiState::Idle);
+        }
+
         if (ui_state == UiState::Connecting) {
             board_wifi_link_t link = {};
             board_wifi_service_get_link(&link);
             const bool target_connected = link.state == BOARD_WIFI_LINK_GOT_IP &&
                                           strcmp(link.ssid, connecting_ssid) == 0;
-            bool target_disconnected = false;
-            {
-                std::lock_guard<std::mutex> lock(shared_mutex);
-                target_disconnected = strcmp(disconnected_ssid, connecting_ssid) == 0;
+            uint32_t target_disconnects = target_disconnect_count.exchange(0);
+            if (target_disconnects > 0 && ignore_next_disconnect) {
+                ignore_next_disconnect = false;
+                --target_disconnects;
             }
 
             if ((events & PENDING_GOT_IP) && target_connected) {
                 finishConnect(true);
-            } else if ((events & PENDING_DISCONNECTED) && target_disconnected) {
-                if (ignore_next_disconnect) {
-                    ignore_next_disconnect = false;
-                } else {
-                    finishConnect(false);
-                }
+            } else if (target_disconnects > 0) {
+                finishConnect(false);
             } else if (events & PENDING_CONNECT_FAILED) {
                 finishConnect(false);
             } else if (lv_tick_elaps(connect_start_tick) > CONNECT_TIMEOUT_MS) {
@@ -855,10 +1252,15 @@ namespace esp_brookesia::apps
             break;
         case BOARD_WIFI_EVENT_DISCONNECTED: {
             std::lock_guard<std::mutex> lock(self->shared_mutex);
-            self->disconnected_ssid[0] = '\0';
-            if (event->payload != nullptr && event->payload_len >= sizeof(wifi_event_sta_disconnected_t)) {
+            if (self->target_connecting_ssid[0] != '\0' &&
+                event->payload != nullptr &&
+                event->payload_len >= sizeof(wifi_event_sta_disconnected_t)) {
                 auto *info = static_cast<const wifi_event_sta_disconnected_t *>(event->payload);
-                copy_ssid(self->disconnected_ssid, sizeof(self->disconnected_ssid), info->ssid, info->ssid_len);
+                char ssid_buf[33];
+                copy_ssid(ssid_buf, sizeof(ssid_buf), info->ssid, info->ssid_len);
+                if (strcmp(ssid_buf, self->target_connecting_ssid) == 0) {
+                    self->target_disconnect_count.fetch_add(1);
+                }
             }
             pending = PENDING_DISCONNECTED;
             break;
@@ -915,15 +1317,38 @@ namespace esp_brookesia::apps
         }
 
         const bool enable = lv_obj_has_state(sw, LV_STATE_CHECKED);
+        if (!enable) {
+            esp_wifi_service_scan_handle_t scan_handle = board_wifi_service_get_scan_handle();
+            if (scan_handle != nullptr) {
+                esp_wifi_service_scan_remove_cb(scan_handle, wifi_scan_done_cb);
+            }
+        }
+
         esp_err_t ret = board_wifi_service_set_enabled(enable);
         if (ret != ESP_OK) {
             ESP_UTILS_LOGW("Set Wi-Fi enabled=%d failed: %s", enable, esp_err_to_name(ret));
         }
 
         if (enable && ret == ESP_OK) {
+            self->pending_events.fetch_and(~PENDING_SCAN_DONE);
+            {
+                std::lock_guard<std::mutex> lock(self->shared_mutex);
+                self->scan_records.clear();
+                self->scan_error = ESP_OK;
+            }
             self->setUiState(UiState::Scanning);
             self->requestScan();
         } else {
+            esp_wifi_service_scan_handle_t scan_handle = board_wifi_service_get_scan_handle();
+            if (scan_handle != nullptr) {
+                esp_wifi_service_scan_remove_cb(scan_handle, wifi_scan_done_cb);
+            }
+            self->pending_events.fetch_and(~PENDING_SCAN_DONE);
+            {
+                std::lock_guard<std::mutex> lock(self->shared_mutex);
+                self->scan_records.clear();
+                self->scan_error = ESP_OK;
+            }
             self->setUiState(UiState::Off);
             if (enable) {
                 self->showMessage("Wi-Fi unavailable", "Unable to turn on Wi-Fi.");
@@ -940,7 +1365,9 @@ namespace esp_brookesia::apps
         // The button is rebuilt by the scan state change; do not delete it inside its own event.
         lv_async_call([](void *param) {
             WlanPage *page = static_cast<WlanPage *>(param);
-            if (page->page_root == nullptr || page->ui_state != UiState::Idle) {
+            if (page->page_root == nullptr || page->page_paused ||
+                lv_obj_get_screen(page->page_root) != lv_scr_act() ||
+                page->ui_state != UiState::Idle) {
                 return;
             }
             page->setUiState(UiState::Scanning);
@@ -952,7 +1379,8 @@ namespace esp_brookesia::apps
     {
         WlanPage *self = static_cast<WlanPage *>(lv_event_get_user_data(e));
         lv_obj_t *btn = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
-        if (self == nullptr || btn == nullptr || self->ui_state != UiState::Idle) {
+        if (self == nullptr || btn == nullptr ||
+            (self->ui_state != UiState::Idle && self->ui_state != UiState::Scanning)) {
             return;
         }
 
@@ -966,12 +1394,31 @@ namespace esp_brookesia::apps
         // Connecting rebuilds the list, which would delete this row inside its own event.
         lv_async_call([](void *param) {
             WlanPage *page = static_cast<WlanPage *>(param);
-            if (page->page_root == nullptr || page->ui_state != UiState::Idle) {
+            if (page->page_root == nullptr || page->page_paused ||
+                lv_obj_get_screen(page->page_root) != lv_scr_act() ||
+                (page->ui_state != UiState::Idle && page->ui_state != UiState::Scanning)) {
+                return;
+            }
+            if (is_unsupported_auth_mode(page->selected_ap.authmode)) {
+                page->showMessage("Unsupported security",
+                                  "This network uses a security mode that is not supported.");
                 return;
             }
             if (page->selected_ap.authmode == WIFI_AUTH_OPEN) {
-                page->startConnect(page->selected_ap, "");
+                page->startConnect(page->selected_ap, "", false);
+                return;
+            }
+
+            esp_wifi_service_profile_mgr_t profile_mgr = board_wifi_service_get_profile_manager();
+            esp_wifi_service_profile_t saved = {};
+            if (profile_mgr != nullptr &&
+                esp_wifi_service_profile_mgr_get(profile_mgr, page->selected_ap.ssid, &saved) == ESP_OK &&
+                (saved.flags & ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED) != 0 &&
+                saved.password[0] != '\0') {
+                page->startConnect(page->selected_ap, saved.password, true);
+                memset(&saved, 0, sizeof(saved));
             } else {
+                memset(&saved, 0, sizeof(saved));
                 page->showPasswordInput(page->selected_ap);
             }
         }, self);
@@ -980,7 +1427,7 @@ namespace esp_brookesia::apps
     void WlanPage::conn_btn_event_cb(lv_event_t *e)
     {
         WlanPage *self = static_cast<WlanPage *>(lv_event_get_user_data(e));
-        if (self != nullptr && self->ui_state == UiState::Idle) {
+        if (self != nullptr && (self->ui_state == UiState::Idle || self->ui_state == UiState::Scanning)) {
             self->showForgetConfirm();
         }
     }
@@ -1020,10 +1467,9 @@ namespace esp_brookesia::apps
         }
 
         const intptr_t action = reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn));
-        self->closeDialog(true);
-
         if (action == DIALOG_ACTION_FORGET) {
             self->forgetConnectedNetwork();
         }
+        self->closeDialog(true);
     }
 } // namespace esp_brookesia::apps

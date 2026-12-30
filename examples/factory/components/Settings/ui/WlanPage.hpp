@@ -32,6 +32,8 @@ public:
     bool run() override;
     bool back() override;
     bool close() override;
+    bool pause() override;
+    bool resume() override;
 
 private:
     enum class UiState {
@@ -58,8 +60,9 @@ private:
         wifi_auth_mode_t authmode;
     };
 
-    static constexpr size_t MAX_AP_NUM = 12;
+    static constexpr size_t MAX_AP_NUM = 32;
     static constexpr uint32_t UI_POLL_PERIOD_MS = 100;
+    static constexpr uint32_t SCAN_TIMEOUT_MS = 20000;
     static constexpr uint32_t CONNECT_TIMEOUT_MS = 20000;
     static constexpr uint8_t CONNECT_PRIORITY = 10;
 
@@ -78,6 +81,9 @@ private:
     lv_obj_t *conn_btn = nullptr;
     lv_obj_t *available_text = nullptr;
     lv_obj_t *refresh_btn = nullptr;
+    lv_obj_t *refresh_icon = nullptr;
+    lv_obj_t *scan_bar_track = nullptr;
+    lv_obj_t *scan_bar_indicator = nullptr;
     std::vector<lv_obj_t *> wifi_btns;
     lv_timer_t *ui_timer = nullptr;
 
@@ -89,15 +95,20 @@ private:
 
     // LVGL-task state.
     UiState ui_state = UiState::Off;
+    bool page_paused = false;
     std::vector<ApInfo> ap_list;
     ApInfo selected_ap = {};
     char wifi_pwd[65] = {};
     char connecting_ssid[33] = {};
+    char forget_target_ssid[33] = {};
     // Link state the list was last built with, to rebuild only when it changes.
     board_wifi_link_t rendered_link = {};
     bool ignore_next_disconnect = false;
     bool restore_profile_on_fail = false;
+    bool connecting_with_saved_profile = false;
+    bool connecting_is_open = false;
     esp_wifi_service_profile_t previous_profile = {};
+    uint32_t scan_start_tick = 0;
     uint32_t connect_start_tick = 0;
     // A scan requested while the station is joining an AP; started once the attempt settles.
     bool scan_deferred = false;
@@ -105,10 +116,11 @@ private:
     // Shared with service callbacks.
     bool events_subscribed = false;
     std::atomic<uint32_t> pending_events{0};
+    std::atomic<uint32_t> target_disconnect_count{0};
     std::mutex shared_mutex;
     std::vector<wifi_ap_record_t> scan_records;
     esp_err_t scan_error = ESP_OK;
-    char disconnected_ssid[33] = {};
+    char target_connecting_ssid[33] = {};
 
     void createUi();
     void destroyUi();
@@ -128,7 +140,8 @@ private:
     void closeDialog(bool async);
 
     void requestScan();
-    void startConnect(const ApInfo &ap, const char *password);
+    void startConnect(const ApInfo &ap, const char *password, bool using_saved_profile = false);
+    void rollbackConnectingProfile(bool abort_attempt);
     void finishConnect(bool success, bool abort_attempt = false);
     void forgetConnectedNetwork();
     void processPendingEvents();

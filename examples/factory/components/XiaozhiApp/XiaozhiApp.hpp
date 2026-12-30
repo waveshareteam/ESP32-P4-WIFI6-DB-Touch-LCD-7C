@@ -106,6 +106,7 @@ private:
         esp_err_t error = ESP_OK;
         uint8_t role = 0;
         bool flag = false;
+        uint32_t ack_id = 0;
         uint32_t chat_generation = 0;
         uint32_t turn_generation = 0;
         char text[512] = {};
@@ -158,6 +159,7 @@ private:
     TaskHandle_t _playback_task = nullptr;
 
     esp_event_handler_instance_t _ip_event_instance = nullptr;
+    bool _wifi_service_subscribed = false;
 
     std::atomic<State> _state{State::NetworkRequired};
     std::atomic<ChannelState> _channel_state{ChannelState::Closed};
@@ -202,11 +204,15 @@ private:
     std::atomic<bool> _input_resampler_reset_requested{false};
     std::atomic<uint32_t> _chat_generation{0};
     std::atomic<uint32_t> _turn_generation{0};
+    std::atomic<uint32_t> _next_ack_id{1};
+    std::atomic<uint32_t> _completed_ack_id{0};
+    std::atomic<bool> _codec_owned{false};
     std::atomic<bool> _control_event_lost{false};
     std::atomic<TickType_t> _last_audio_packet_tick{0};
     std::atomic<TickType_t> _last_audio_write_tick{0};
     std::atomic<TickType_t> _tts_stop_tick{0};
     bool _transport_connected = false;
+    bool _server_goodbye_pending = false;
     std::atomic<uint32_t> _server_goodbye_generation{0};
     std::atomic<bool> _restart_transport_after_playback{false};
     bool _awaiting_response = false;
@@ -248,6 +254,8 @@ private:
 
     bool isNetworkReady() const;
     void updateNetworkState();
+    void postNetworkChanged(bool ready, bool ip_changed = false);
+    void handleWifiServiceEvent(uint16_t event_id, const void *payload, size_t payload_len);
 
     bool postControlEvent(const ControlEvent &event, bool wait_for_ack = false);
     void controlLoop();

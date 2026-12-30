@@ -54,6 +54,44 @@ namespace esp_brookesia::apps {
 static constexpr uint32_t CAMERA_PPA_SCALE_STEPS_PER_UNIT = 16;
 // Upscale limit searched when no factor gives an exact panel-size output.
 static constexpr uint32_t CAMERA_PPA_SCALE_SEARCH_STEPS = 16;
+// Extra counter-clockwise rotation applied to the camera sensor frame on the native LCD panel.
+static constexpr ppa_srm_rotation_angle_t CAMERA_PANEL_ROTATION_CCW = PPA_SRM_ROTATION_ANGLE_90;
+// Mirror flags applied after rotation in PPA SRM (offset OV5647's default single-axis flip).
+static constexpr bool CAMERA_MIRROR_X = true;
+static constexpr bool CAMERA_MIRROR_Y = false;
+
+static bool isQuarterTurn(ppa_srm_rotation_angle_t rotation)
+{
+    return rotation == PPA_SRM_ROTATION_ANGLE_90 || rotation == PPA_SRM_ROTATION_ANGLE_270;
+}
+
+static uint32_t ppaCcwToDegrees(ppa_srm_rotation_angle_t rotation)
+{
+    switch (rotation) {
+    case PPA_SRM_ROTATION_ANGLE_90:
+        return 90;
+    case PPA_SRM_ROTATION_ANGLE_180:
+        return 180;
+    case PPA_SRM_ROTATION_ANGLE_270:
+        return 270;
+    default:
+        return 0;
+    }
+}
+
+static ppa_srm_rotation_angle_t degreesToPpaCcw(uint32_t ccw_deg)
+{
+    switch ((ccw_deg % 360U) / 90U) {
+    case 1:
+        return PPA_SRM_ROTATION_ANGLE_90;
+    case 2:
+        return PPA_SRM_ROTATION_ANGLE_180;
+    case 3:
+        return PPA_SRM_ROTATION_ANGLE_270;
+    default:
+        return PPA_SRM_ROTATION_ANGLE_0;
+    }
+}
 
 struct CaptureRequest {
     Camera *camera;
@@ -85,7 +123,8 @@ static uint32_t exactKeep(uint32_t dst, uint32_t steps)
     return (static_cast<uint64_t>(keep) * steps / STEPS == dst) ? keep : 0;
 }
 
-static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h)
+static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                        ppa_srm_rotation_angle_t rotation)
 {
     constexpr uint32_t STEPS = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
     CoverCropConfig crop = {
@@ -102,13 +141,12 @@ static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t
         return crop;
     }
 
-    // Turn a portrait frame onto a landscape panel (and vice versa). After
-    // the quarter turn the panel width is covered by the source height. A
-    // square frame has no orientation and is never turned.
-    const bool rotate = (src_w != src_h) && ((src_h > src_w) != (dst_h > dst_w));
-    crop.rotation = rotate ? PPA_SRM_ROTATION_ANGLE_270 : PPA_SRM_ROTATION_ANGLE_0;
-    const uint32_t along_w = rotate ? src_h : src_w;
-    const uint32_t along_h = rotate ? src_w : src_h;
+    // Apply the explicit board-specific sensor rotation directly (do not auto-add 270 deg
+    // when source and panel orientations differ, since sensor orientation is fixed on PCB).
+    crop.rotation = rotation;
+    const bool quarter_turn = isQuarterTurn(crop.rotation);
+    const uint32_t along_w = quarter_turn ? src_h : src_w;
+    const uint32_t along_h = quarter_turn ? src_w : src_h;
 
     // Smallest 1/16 step that covers both panel directions.
     const uint64_t need_w = static_cast<uint64_t>(dst_w) * STEPS;
@@ -139,8 +177,8 @@ static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t
     keep_along_w = keep_along_w ? keep_along_w : 1;
     keep_along_h = keep_along_h ? keep_along_h : 1;
 
-    const uint32_t keep_w = rotate ? keep_along_h : keep_along_w;
-    const uint32_t keep_h = rotate ? keep_along_w : keep_along_h;
+    const uint32_t keep_w = quarter_turn ? keep_along_h : keep_along_w;
+    const uint32_t keep_h = quarter_turn ? keep_along_w : keep_along_h;
     crop.crop_x = (src_w - keep_w) / 2;
     crop.crop_y = (src_h - keep_h) / 2;
     crop.crop_w = keep_w;
@@ -151,12 +189,19 @@ static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t
     return crop;
 }
 
-// Plan the cover crop directly on the native panel. The camera is fixed to the panel, so the
-// frame orientation does not depend on the rotation LVGL applies to the UI. The 7C sensor frame
-// goes onto the native panel without an extra half turn.
+// Plan the cover crop directly on the native panel, applying CAMERA_PANEL_ROTATION_CCW.
 static CoverCropConfig computePanelCrop(uint32_t src_w, uint32_t src_h, const board_display_info_t &panel)
 {
-    return computeCoverCrop(src_w, src_h, panel.width, panel.height);
+    return computeCoverCrop(src_w, src_h, panel.width, panel.height, CAMERA_PANEL_ROTATION_CCW);
+}
+
+// Compute the CCW rotation from the raw sensor frame to upright top-down coordinates
+// (used by LVGL preview thumbnails and uploaded JPEGs). Since LVGL rotates upright UI
+// clockwise by board_display_get_rotation() onto the native panel, upright = panel_ccw + lvgl_cw.
+static ppa_srm_rotation_angle_t computeUprightRotation(uint32_t src_w, uint32_t src_h, const board_display_info_t &panel)
+{
+    const CoverCropConfig panel_fit = computePanelCrop(src_w, src_h, panel);
+    return degreesToPpaCcw(ppaCcwToDegrees(panel_fit.rotation) + board_display_get_rotation());
 }
 
 Camera *Camera::_instance = nullptr;
@@ -552,12 +597,12 @@ esp_err_t Camera::captureJpeg(uint8_t **data, size_t *length, CapturePreview *pr
 esp_err_t Camera::makePreview(const void *frame, CapturePreview *preview)
 {
     constexpr uint32_t STEPS = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
-    const CoverCropConfig fit = computePanelCrop(_camera_width, _camera_height, _display_info);
-    const bool rotated = fit.rotation != PPA_SRM_ROTATION_ANGLE_0;
+    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation(_camera_width, _camera_height, _display_info);
+    const bool quarter_turn = isQuarterTurn(upright_rot);
     const uint32_t scaled_w = _camera_width * PREVIEW_SCALE_STEPS / STEPS;
     const uint32_t scaled_h = _camera_height * PREVIEW_SCALE_STEPS / STEPS;
-    const uint32_t out_w = rotated ? scaled_h : scaled_w;
-    const uint32_t out_h = rotated ? scaled_w : scaled_h;
+    const uint32_t out_w = quarter_turn ? scaled_h : scaled_w;
+    const uint32_t out_h = quarter_turn ? scaled_w : scaled_h;
     ESP_RETURN_ON_FALSE(out_w > 0 && out_h > 0, ESP_ERR_INVALID_STATE, ESP_UTILS_LOG_TAG,
                         "Preview geometry unavailable");
     if (_ppa_srm_handle == nullptr) {
@@ -589,9 +634,11 @@ esp_err_t Camera::makePreview(const void *frame, CapturePreview *preview)
     srm_config.out.block_offset_x = 0;
     srm_config.out.block_offset_y = 0;
     srm_config.out.srm_cm = _lcd_color_mode;
-    srm_config.rotation_angle = fit.rotation;
+    srm_config.rotation_angle = upright_rot;
     srm_config.scale_x = static_cast<float>(PREVIEW_SCALE_STEPS) / STEPS;
     srm_config.scale_y = srm_config.scale_x;
+    srm_config.mirror_x = CAMERA_MIRROR_X;
+    srm_config.mirror_y = CAMERA_MIRROR_Y;
     srm_config.mode = PPA_TRANS_MODE_BLOCKING;
     esp_err_t ret = ppa_do_scale_rotate_mirror(_ppa_srm_handle, &srm_config);
     if (ret != ESP_OK) {
@@ -784,6 +831,61 @@ esp_err_t Camera::captureJpegOnStreamCore(uint8_t **data, size_t *length, Captur
             ESP_LOGW(ESP_UTILS_LOG_TAG, "Capture preview unavailable");
         }
     }
+    uint8_t *rotated_frame = nullptr;
+    const uint8_t *encode_src = static_cast<const uint8_t *>(_camera_buffers[frame.index]);
+    size_t encode_src_size = _camera_buffer_size;
+    uint32_t encode_w = _camera_width;
+    uint32_t encode_h = _camera_height;
+    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation(_camera_width, _camera_height, _display_info);
+    if (ret == ESP_OK && (upright_rot != PPA_SRM_ROTATION_ANGLE_0 || CAMERA_MIRROR_X || CAMERA_MIRROR_Y)) {
+        if (_ppa_srm_handle == nullptr) {
+            ppa_client_config_t ppa_srm_config = {
+                .oper_type = PPA_OPERATION_SRM,
+            };
+            ret = ppa_register_client(&ppa_srm_config, &_ppa_srm_handle);
+        }
+        if (ret == ESP_OK) {
+            const bool quarter_turn = isQuarterTurn(upright_rot);
+            encode_w = quarter_turn ? _camera_height : _camera_width;
+            encode_h = quarter_turn ? _camera_width : _camera_height;
+            encode_src_size = static_cast<size_t>(encode_w) * encode_h * _camera_bytes_per_pixel;
+            const size_t alloc_size = ALIGN_UP(encode_src_size, _data_cache_line_size);
+            rotated_frame = static_cast<uint8_t *>(
+                                heap_caps_aligned_alloc(_data_cache_line_size, alloc_size,
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!rotated_frame) {
+                ret = ESP_ERR_NO_MEM;
+            } else {
+                ppa_srm_oper_config_t srm_config = {};
+                srm_config.in.buffer = _camera_buffers[frame.index];
+                srm_config.in.pic_w = _camera_width;
+                srm_config.in.pic_h = _camera_height;
+                srm_config.in.block_w = _camera_width;
+                srm_config.in.block_h = _camera_height;
+                srm_config.in.block_offset_x = 0;
+                srm_config.in.block_offset_y = 0;
+                srm_config.in.srm_cm = _camera_color_mode;
+                srm_config.out.buffer = rotated_frame;
+                srm_config.out.buffer_size = alloc_size;
+                srm_config.out.pic_w = encode_w;
+                srm_config.out.pic_h = encode_h;
+                srm_config.out.block_offset_x = 0;
+                srm_config.out.block_offset_y = 0;
+                srm_config.out.srm_cm = _camera_color_mode;
+                srm_config.rotation_angle = upright_rot;
+                srm_config.scale_x = 1.0f;
+                srm_config.scale_y = 1.0f;
+                srm_config.mirror_x = CAMERA_MIRROR_X;
+                srm_config.mirror_y = CAMERA_MIRROR_Y;
+                srm_config.mode = PPA_TRANS_MODE_BLOCKING;
+                ret = ppa_do_scale_rotate_mirror(_ppa_srm_handle, &srm_config);
+                if (ret == ESP_OK) {
+                    encode_src = rotated_frame;
+                }
+            }
+        }
+    }
+
     jpeg_encode_engine_cfg_t engine_cfg = {};
     engine_cfg.timeout_ms = 1000;
     if (ret == ESP_OK) {
@@ -799,13 +901,17 @@ esp_err_t Camera::captureJpegOnStreamCore(uint8_t **data, size_t *length, Captur
         }
     }
     jpeg_encode_cfg_t config = {};
-    config.width = _camera_width;
-    config.height = _camera_height;
+    config.width = encode_w;
+    config.height = encode_h;
     config.src_type = _camera_jpeg_format;
     config.sub_sample = JPEG_DOWN_SAMPLING_YUV422;
     config.image_quality = 75;
     if (ret == ESP_OK) {
-        ret = jpeg_encoder_process(encoder, &config, static_cast<const uint8_t *>(_camera_buffers[frame.index]), _camera_buffer_size, output, output_size, &encoded_size);
+        ret = jpeg_encoder_process(encoder, &config, encode_src, encode_src_size, output, output_size, &encoded_size);
+    }
+    if (rotated_frame) {
+        heap_caps_free(rotated_frame);
+        rotated_frame = nullptr;
     }
     if (encoder) {
         jpeg_del_encoder_engine(encoder);
@@ -855,20 +961,28 @@ esp_err_t Camera::startDummyPreview()
         );
     }
 
-    ret = esp_lv_adapter_set_dummy_draw(_display, true);
-    if (ret != ESP_OK) {
-        stopDummyPreview();
-        return ret;
+    {
+        std::lock_guard<std::mutex> lock(_blit_mutex);
+        if (!_preview_running.load()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        ret = esp_lv_adapter_set_dummy_draw(_display, true);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        _dummy_enabled = true;
     }
-    _dummy_enabled = true;
 
     // Dummy draw only skips LVGL's flush, so the LVGL task keeps polling the touch input device.
     // The preview loop reads the swipe from that pointer device instead of the touch driver.
-    for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
-        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-            _touch_indev = indev;
-            break;
+    if (board_display_lock(-1)) {
+        for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
+            if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+                _touch_indev = indev;
+                break;
+            }
         }
+        board_display_unlock();
     }
     if (_touch_indev == nullptr) {
         ESP_LOGW(ESP_UTILS_LOG_TAG, "No LVGL touch input, swipe-to-exit is unavailable");
@@ -879,6 +993,10 @@ esp_err_t Camera::startDummyPreview()
     const size_t lcd_buffer_size =
         static_cast<size_t>(_display_info.width) * _display_info.height * _lcd_bytes_per_pixel;
     for (int i = 0; i < _display_info.frame_buffer_num; i++) {
+        if (!_preview_running.load()) {
+            stopDummyPreview();
+            return ESP_ERR_INVALID_STATE;
+        }
         memset(_lcd_buffers[i], 0, lcd_buffer_size);
         ret = esp_cache_msync(_lcd_buffers[i], lcd_buffer_size,
                               ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
@@ -1028,11 +1146,8 @@ esp_err_t Camera::handleFrame()
     srm_config.rotation_angle = crop.rotation;
     srm_config.scale_x = crop.scale_x;
     srm_config.scale_y = crop.scale_y;
-    // Match the LCD-X/4B/5/Platform camera orientation: the previous 180
-    // degree flip (mirror_x = mirror_y = 1) did not correspond to the panel
-    // rotation, which the touch correction left unchanged.
-    srm_config.mirror_x = 0;
-    srm_config.mirror_y = 0;
+    srm_config.mirror_x = CAMERA_MIRROR_X;
+    srm_config.mirror_y = CAMERA_MIRROR_Y;
     srm_config.rgb_swap = 0;
     srm_config.byte_swap = 0;
     srm_config.mode = PPA_TRANS_MODE_BLOCKING;
@@ -1069,18 +1184,21 @@ esp_err_t Camera::handleFrame()
 void Camera::previewTask()
 {
     bool request_close = false;
-    esp_err_t ret = initVideoDriver();
-    if (ret == ESP_OK) {
+    esp_err_t ret = _preview_running.load() ? initVideoDriver() : ESP_ERR_INVALID_STATE;
+    if (ret == ESP_OK && _preview_running.load()) {
         ret = openVideoDevice();
     }
-    if (ret == ESP_OK) {
+    if (ret == ESP_OK && _preview_running.load()) {
+        struct timeval timeout = {};
+        timeout.tv_sec = 2;
+        (void)ioctl(_video_fd, VIDIOC_S_DQBUF_TIMEOUT, &timeout);
         ret = setupCameraBuffers();
     }
-    if (ret == ESP_OK) {
+    if (ret == ESP_OK && _preview_running.load()) {
         ret = startDummyPreview();
     }
 
-    if (ret == ESP_OK) {
+    if (ret == ESP_OK && _preview_running.load()) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         if (ioctl(_video_fd, VIDIOC_STREAMON, &type) != 0) {
             ESP_LOGE(ESP_UTILS_LOG_TAG, "VIDIOC_STREAMON failed");

@@ -35,26 +35,4 @@ menu "Example Configuration"
             bool "400 kHz (fast mode)"
     endchoice
 
-    config EXAMPLE_I2C_WAVEFORM_ADDRESS
-        hex "Waveform test slave address"
-        range 0x08 0x77
-        default 0x50
-        help
-            7-bit address used by the continuous waveform test.
-
-    config EXAMPLE_I2C_WAVEFORM_DATA
-        hex "Waveform test data"
-        range 0x00 0xff
-        default 0x55
-        help
-            Byte sent continuously after the address. ACK checking is disabled
-            so a waveform is generated even when no slave is connected.
-
-    config EXAMPLE_I2C_WAVEFORM_INTERVAL_MS
-        int "Waveform test interval (ms)"
-        range 1 10000
-        default 20
-        help
-            Delay between continuous I2C waveform transactions.
-
 endmenu

@@ -13,37 +13,54 @@
 
 #if __has_include("gen_board_device_custom.h")
 #include "gen_board_device_custom.h"
+#define BOARD_HAS_CUSTOM_CAN_DESCRIPTOR 1
 #else
-typedef struct {
-    const char *name;
-    const char *type;
-    int8_t tx_io_num;
-    int8_t rx_io_num;
-    int32_t bitrate;
-} dev_custom_can_config_t;
+#define BOARD_HAS_CUSTOM_CAN_DESCRIPTOR 0
 #endif
 
 static const char *TAG = "board_periph";
 
+#if BOARD_HAS_CUSTOM_CAN_DESCRIPTOR
 #define BOARD_DEVICE_NAME_CAN      "can"
+#endif
 #define BOARD_PERIPH_NAME_UART_232 "uart_232"
 #define BOARD_PERIPH_NAME_UART_485 "uart_485"
 
-esp_err_t board_twai_get_pins(gpio_num_t *tx_gpio, gpio_num_t *rx_gpio)
+static void board_twai_resolve_config(gpio_num_t *tx_gpio, gpio_num_t *rx_gpio, uint32_t *default_bitrate)
 {
-    gpio_num_t tx = BOARD_TWAI_TX_GPIO;
-    gpio_num_t rx = BOARD_TWAI_RX_GPIO;
-    dev_custom_can_config_t *can_cfg = NULL;
-    if (esp_board_manager_get_device_config(BOARD_DEVICE_NAME_CAN, (void **)&can_cfg) == ESP_OK && can_cfg) {
-        tx = (gpio_num_t)can_cfg->tx_io_num;
-        rx = (gpio_num_t)can_cfg->rx_io_num;
+    static bool s_resolved = false;
+    static gpio_num_t s_tx = BOARD_TWAI_TX_GPIO;
+    static gpio_num_t s_rx = BOARD_TWAI_RX_GPIO;
+    static uint32_t s_bitrate = 250000;
+
+    if (!s_resolved) {
+#if BOARD_HAS_CUSTOM_CAN_DESCRIPTOR
+        dev_custom_can_config_t *can_cfg = NULL;
+        if (esp_board_manager_get_device_config(BOARD_DEVICE_NAME_CAN, (void **)&can_cfg) == ESP_OK && can_cfg) {
+            s_tx = (gpio_num_t)can_cfg->tx_io_num;
+            s_rx = (gpio_num_t)can_cfg->rx_io_num;
+            if (can_cfg->bitrate > 0) {
+                s_bitrate = (uint32_t)can_cfg->bitrate;
+            }
+        }
+#endif
+        s_resolved = true;
     }
+
     if (tx_gpio != NULL) {
-        *tx_gpio = tx;
+        *tx_gpio = s_tx;
     }
     if (rx_gpio != NULL) {
-        *rx_gpio = rx;
+        *rx_gpio = s_rx;
     }
+    if (default_bitrate != NULL) {
+        *default_bitrate = s_bitrate;
+    }
+}
+
+esp_err_t board_twai_get_pins(gpio_num_t *tx_gpio, gpio_num_t *rx_gpio)
+{
+    board_twai_resolve_config(tx_gpio, rx_gpio, NULL);
     return ESP_OK;
 }
 
@@ -54,16 +71,10 @@ esp_err_t board_twai_new_node(uint32_t bitrate, uint32_t tx_queue_depth, bool li
 
     gpio_num_t tx_gpio = BOARD_TWAI_TX_GPIO;
     gpio_num_t rx_gpio = BOARD_TWAI_RX_GPIO;
-    dev_custom_can_config_t *can_cfg = NULL;
-    if (esp_board_manager_get_device_config(BOARD_DEVICE_NAME_CAN, (void **)&can_cfg) == ESP_OK && can_cfg) {
-        tx_gpio = (gpio_num_t)can_cfg->tx_io_num;
-        rx_gpio = (gpio_num_t)can_cfg->rx_io_num;
-        if (bitrate == 0 && can_cfg->bitrate > 0) {
-            bitrate = (uint32_t)can_cfg->bitrate;
-        }
-    }
+    uint32_t default_bitrate = 250000;
+    board_twai_resolve_config(&tx_gpio, &rx_gpio, &default_bitrate);
     if (bitrate == 0) {
-        bitrate = 250000;
+        bitrate = default_bitrate;
     }
 
     twai_onchip_node_config_t config = {};

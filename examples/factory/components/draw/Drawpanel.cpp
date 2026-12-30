@@ -3,7 +3,9 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "board_display.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_touch.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -23,7 +25,14 @@ LV_IMG_DECLARE(img_app_drawpanel);
 namespace esp_brookesia::apps {
 
 static constexpr int32_t STROKE_WIDTH = 10;
-static constexpr uint32_t STROKE_COLOR = 0xFF0000;
+// Distinct colors for up to 5 simultaneous fingers (Red, Blue, Green, Orange, Purple).
+static constexpr uint32_t STROKE_COLORS[5] = {
+    0xE53935,
+    0x1E88E5,
+    0x43A047,
+    0xFB8C00,
+    0x8E24AA,
+};
 static constexpr uint32_t CANVAS_BG_COLOR = 0xFFFFE0;
 // Same pixel format as the display so the canvas blit needs no conversion.
 static constexpr lv_color_format_t CANVAS_COLOR_FORMAT = LV_COLOR_FORMAT_RGB565;
@@ -78,8 +87,7 @@ Drawpanel::Drawpanel(bool use_status_bar, bool use_navigation_bar) :
     _canvas(nullptr),
     _draw_buf{},
     _canvas_mem(nullptr),
-    _stroke_active(false),
-    _last_point{0, 0}
+    _strokes{}
 {
 }
 
@@ -123,7 +131,7 @@ bool Drawpanel::close(void)
 
     // The canvas must outlive close(): the core snapshots the screen for the
     // recents view right after this. It is released in cleanResource().
-    _stroke_active = false;
+    resetStrokes();
 
     return true;
 }
@@ -145,6 +153,8 @@ bool Drawpanel::deinit()
 bool Drawpanel::pause()
 {
     ESP_UTILS_LOGD("Pause");
+
+    resetStrokes();
 
     return true;
 }
@@ -201,7 +211,7 @@ bool Drawpanel::createCanvas(lv_obj_t *parent, int32_t width, int32_t height)
 
 void Drawpanel::releaseCanvas(void)
 {
-    _stroke_active = false;
+    resetStrokes();
 
     // Delete the object before freeing the buffer it still references.
     if (_canvas) {
@@ -215,14 +225,18 @@ void Drawpanel::releaseCanvas(void)
     }
 }
 
-void Drawpanel::drawDot(const lv_point_t &point)
+void Drawpanel::resetStrokes(void)
 {
-    lv_layer_t layer;
-    lv_canvas_init_layer(_canvas, &layer);
+    for (size_t i = 0; i < MAX_TOUCH_POINTS; ++i) {
+        _strokes[i].active = false;
+    }
+}
 
+void Drawpanel::queueDot(lv_layer_t &layer, const lv_point_t &point, uint32_t color)
+{
     lv_draw_rect_dsc_t dsc;
     lv_draw_rect_dsc_init(&dsc);
-    dsc.bg_color = lv_color_hex(STROKE_COLOR);
+    dsc.bg_color = lv_color_hex(color);
     dsc.radius = LV_RADIUS_CIRCLE;
 
     const int32_t half = STROKE_WIDTH / 2;
@@ -231,23 +245,13 @@ void Drawpanel::drawDot(const lv_point_t &point)
         point.x - half + STROKE_WIDTH - 1, point.y - half + STROKE_WIDTH - 1
     };
     lv_draw_rect(&layer, &dsc, &coords);
-
-    flushLayer(layer, strokeBounds(point, point));
 }
 
-void Drawpanel::drawSegment(const lv_point_t &from, const lv_point_t &to)
+void Drawpanel::queueSegment(lv_layer_t &layer, const lv_point_t &from, const lv_point_t &to, uint32_t color)
 {
-    // LVGL skips zero-length lines; nothing to draw or invalidate.
-    if (from.x == to.x && from.y == to.y) {
-        return;
-    }
-
-    lv_layer_t layer;
-    lv_canvas_init_layer(_canvas, &layer);
-
     lv_draw_line_dsc_t dsc;
     lv_draw_line_dsc_init(&dsc);
-    dsc.color = lv_color_hex(STROKE_COLOR);
+    dsc.color = lv_color_hex(color);
     dsc.width = STROKE_WIDTH;
     dsc.round_start = 1;
     dsc.round_end = 1;
@@ -256,15 +260,13 @@ void Drawpanel::drawSegment(const lv_point_t &from, const lv_point_t &to)
     dsc.p2.x = to.x;
     dsc.p2.y = to.y;
     lv_draw_line(&layer, &dsc);
-
-    flushLayer(layer, strokeBounds(from, to));
 }
 
-void Drawpanel::flushLayer(lv_layer_t &layer, const lv_area_t &dirty)
+void Drawpanel::flushLayer(lv_layer_t &layer, const lv_area_t *dirty_areas, size_t dirty_count)
 {
     // Same dispatch loop as lv_canvas_finish_layer(), minus its full-object
-    // lv_obj_invalidate(): a full-screen redraw per touch sample would starve
-    // the touch read and turn strokes into polylines.
+    // lv_obj_invalidate(): invalidating only each finger's stroke bounds keeps
+    // 5-finger drawing responsive even when fingers are on opposite edges.
     lv_display_t *display = lv_obj_get_display(_canvas);
     while (layer.draw_task_head) {
         lv_draw_dispatch_wait_for_request();
@@ -276,9 +278,124 @@ void Drawpanel::flushLayer(lv_layer_t &layer, const lv_area_t &dirty)
 
     lv_area_t canvas_coords;
     lv_obj_get_coords(_canvas, &canvas_coords);
-    lv_area_t abs_dirty = dirty;
-    lv_area_move(&abs_dirty, canvas_coords.x1, canvas_coords.y1);
-    lv_obj_invalidate_area(_canvas, &abs_dirty);
+    for (size_t i = 0; i < dirty_count; ++i) {
+        lv_area_t abs_dirty = dirty_areas[i];
+        lv_area_move(&abs_dirty, canvas_coords.x1, canvas_coords.y1);
+        lv_obj_invalidate_area(_canvas, &abs_dirty);
+    }
+}
+
+void Drawpanel::processTouchPoints(lv_indev_t *indev, bool pressed_event)
+{
+    esp_lcd_touch_point_data_t raw_points[MAX_TOUCH_POINTS] = {};
+    uint8_t point_count = 0;
+    bool use_multi = false;
+
+    // esp_lv_adapter has already called esp_lcd_touch_read_data() for this tick;
+    // read the cached multi-touch snapshot directly without extra I2C traffic.
+    esp_lcd_touch_handle_t tp = board_display_get_touch_handle();
+    if (tp != nullptr &&
+            esp_lcd_touch_get_data(tp, raw_points, &point_count, MAX_TOUCH_POINTS) == ESP_OK &&
+            point_count > 0) {
+        use_multi = true;
+    } else if (indev != nullptr) {
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        raw_points[0].x = static_cast<uint16_t>(pt.x < 0 ? 0 : pt.x);
+        raw_points[0].y = static_cast<uint16_t>(pt.y < 0 ? 0 : pt.y);
+        raw_points[0].track_id = 0;
+        point_count = 1;
+    } else {
+        return;
+    }
+
+    if (pressed_event && !use_multi) {
+        resetStrokes();
+    }
+
+    lv_area_t canvas_coords;
+    lv_obj_get_coords(_canvas, &canvas_coords);
+    const int32_t max_x = lv_area_get_width(&canvas_coords) - 1;
+    const int32_t max_y = lv_area_get_height(&canvas_coords) - 1;
+
+    bool seen_slot[MAX_TOUCH_POINTS] = {};
+    struct PendingDraw {
+        bool is_dot;
+        lv_point_t from;
+        lv_point_t to;
+        uint32_t color;
+    };
+    PendingDraw draws[MAX_TOUCH_POINTS];
+    lv_area_t dirty_areas[MAX_TOUCH_POINTS];
+    size_t draw_count = 0;
+
+    for (uint8_t i = 0; i < point_count; ++i) {
+        const uint8_t id = raw_points[i].track_id;
+        lv_point_t pt;
+        pt.x = LV_CLAMP(0, static_cast<int32_t>(raw_points[i].x) - canvas_coords.x1, max_x);
+        pt.y = LV_CLAMP(0, static_cast<int32_t>(raw_points[i].y) - canvas_coords.y1, max_y);
+
+        // Match an already-active slot with the same hardware track_id first.
+        int slot = -1;
+        for (size_t s = 0; s < MAX_TOUCH_POINTS; ++s) {
+            if (_strokes[s].active && _strokes[s].track_id == id && !seen_slot[s]) {
+                slot = static_cast<int>(s);
+                break;
+            }
+        }
+        // Otherwise allocate a free slot (preferring index == track_id for stable colors).
+        if (slot < 0 && id < MAX_TOUCH_POINTS && !_strokes[id].active && !seen_slot[id]) {
+            slot = static_cast<int>(id);
+        }
+        if (slot < 0) {
+            for (size_t s = 0; s < MAX_TOUCH_POINTS; ++s) {
+                if (!_strokes[s].active && !seen_slot[s]) {
+                    slot = static_cast<int>(s);
+                    break;
+                }
+            }
+        }
+        if (slot < 0) {
+            continue;
+        }
+
+        seen_slot[slot] = true;
+        const uint32_t color = STROKE_COLORS[slot];
+        if (!_strokes[slot].active) {
+            draws[draw_count] = {true, pt, pt, color};
+            dirty_areas[draw_count] = strokeBounds(pt, pt);
+            ++draw_count;
+        } else if (_strokes[slot].last_point.x != pt.x || _strokes[slot].last_point.y != pt.y) {
+            draws[draw_count] = {false, _strokes[slot].last_point, pt, color};
+            dirty_areas[draw_count] = strokeBounds(_strokes[slot].last_point, pt);
+            ++draw_count;
+        }
+        _strokes[slot].active = true;
+        _strokes[slot].track_id = id;
+        _strokes[slot].last_point = pt;
+    }
+
+    // Release any fingers that were lifted since the previous sample.
+    for (size_t s = 0; s < MAX_TOUCH_POINTS; ++s) {
+        if (!seen_slot[s]) {
+            _strokes[s].active = false;
+        }
+    }
+
+    if (draw_count == 0) {
+        return;
+    }
+
+    lv_layer_t layer;
+    lv_canvas_init_layer(_canvas, &layer);
+    for (size_t i = 0; i < draw_count; ++i) {
+        if (draws[i].is_dot) {
+            queueDot(layer, draws[i].to, draws[i].color);
+        } else {
+            queueSegment(layer, draws[i].from, draws[i].to, draws[i].color);
+        }
+    }
+    flushLayer(layer, dirty_areas, draw_count);
 }
 
 void Drawpanel::touch_event_cb(lv_event_t *e)
@@ -291,7 +408,7 @@ void Drawpanel::touch_event_cb(lv_event_t *e)
         // Whoever deletes the canvas, never touch it again; the buffer is freed
         // separately by releaseCanvas().
         app->_canvas = nullptr;
-        app->_stroke_active = false;
+        app->resetStrokes();
         return;
     }
     if (app->_canvas == nullptr) {
@@ -300,34 +417,12 @@ void Drawpanel::touch_event_cb(lv_event_t *e)
 
     switch (code) {
     case LV_EVENT_PRESSED:
-    case LV_EVENT_PRESSING: {
-        lv_indev_t *indev = lv_event_get_indev(e);
-        if (indev == nullptr) {
-            return;
-        }
-
-        lv_point_t point;
-        lv_indev_get_point(indev, &point);
-
-        // Canvas-local coordinates; PRESS_LOCK keeps the press on the canvas
-        // when the finger slides off, so pin the stroke to the edge.
-        lv_area_t canvas_coords;
-        lv_obj_get_coords(app->_canvas, &canvas_coords);
-        point.x = LV_CLAMP(0, point.x - canvas_coords.x1, lv_area_get_width(&canvas_coords) - 1);
-        point.y = LV_CLAMP(0, point.y - canvas_coords.y1, lv_area_get_height(&canvas_coords) - 1);
-
-        if (code == LV_EVENT_PRESSED || !app->_stroke_active) {
-            app->drawDot(point);
-        } else {
-            app->drawSegment(app->_last_point, point);
-        }
-        app->_last_point = point;
-        app->_stroke_active = true;
+    case LV_EVENT_PRESSING:
+        app->processTouchPoints(lv_event_get_indev(e), code == LV_EVENT_PRESSED);
         break;
-    }
     case LV_EVENT_RELEASED:
     case LV_EVENT_PRESS_LOST:
-        app->_stroke_active = false;
+        app->resetStrokes();
         break;
     default:
         break;

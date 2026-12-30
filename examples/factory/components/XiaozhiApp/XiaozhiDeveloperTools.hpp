@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include "esp_xiaozhi_chat.h"
 
@@ -21,6 +22,9 @@ namespace esp_brookesia::apps {
  * transport starts. Only callable tools should be registered.
  */
 esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp);
+#ifndef CONFIG_FACTORY_NO_CAMERA
 void setXiaozhiDeveloperToolsChat(esp_xiaozhi_chat_handle_t chat);
+void setXiaozhiDeveloperToolsVisible(bool visible);
+#endif
 
 } // namespace esp_brookesia::apps

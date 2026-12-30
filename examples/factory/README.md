@@ -9,7 +9,7 @@
 <p align="center">English | <a href="README_ZH.md">简体中文</a></p>
 
 <p align="center">
-  Factory firmware for the Waveshare ESP32-P4-WIFI6-DB-Touch-LCD-7C, built on the ESP-Brookesia phone-style launcher, with multimedia, camera, RS485/RS232, CAN and Xiaozhi AI voice assistant apps.
+  Factory firmware for the Waveshare ESP32-P4-WIFI6-DB-Touch-LCD-7C, built on the ESP-Brookesia phone-style launcher, with multimedia, optional camera, RS485/RS232, CAN and Xiaozhi AI voice assistant apps.
 </p>
 
 ---
@@ -21,7 +21,7 @@
   <tr><td>SoC</td><td>ESP32-P4NRW32X</td><td>Dual-core RISC-V at 400 MHz, 32 MiB in-package PSRAM, external 32 MiB flash</td></tr>
   <tr><td>Display</td><td>EK79007</td><td>7-inch 1024 x 600 MIPI-DSI panel</td></tr>
   <tr><td>Touch</td><td>GT911</td><td>Capacitive touch</td></tr>
-  <tr><td>Camera</td><td>OV5647</td><td>5 MP MIPI-CSI sensor</td></tr>
+  <tr><td>Camera</td><td>OV5647 (optional)</td><td>5 MP MIPI-CSI sensor</td></tr>
   <tr><td>Audio</td><td>ES8389</td><td>Low-power audio codec, two differential microphones</td></tr>
   <tr><td>Wireless</td><td>ESP32-C5-MINI-1</td><td>Dual-band Wi-Fi 6 and Bluetooth LE co-processor over SDIO</td></tr>
   <tr><td>Storage</td><td>Micro SD card slot</td><td>4-bit SDMMC, mounted at <code>/sdcard</code></td></tr>
@@ -40,7 +40,21 @@ You need ESP-IDF v5.5.x or v6.1.1 and network access to the ESP Component Regist
 ```sh
 python -m pip install --upgrade esp-bmgr-assist
 idf.py set-target esp32p4
+```
+
+Run one command for your hardware. To switch variants, rerun the corresponding command. No camera setting in `menuconfig` is needed.
+
+```sh
+# With camera
 idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c
+
+# Without camera
+idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c -a components/board_overlays/no_camera
+```
+
+Both variants use ES8389 feedback and support local video playback. The [no_camera overlay](components/board_overlays/no_camera/board_amend.yaml) skips camera device generation and disables the Camera app and Xiaozhi photo tool.
+
+```sh
 idf.py build
 idf.py -p PORT flash monitor
 ```
@@ -93,7 +107,7 @@ The 32 MiB flash layout is defined in `partitions.csv`; the partition table is a
   <tr><td>Calculator</td><td>Touch-friendly Brookesia calculator</td><td><code>components/brookesia_app_calculator/</code></td></tr>
   <tr><td>SpecAnalyzer</td><td>FFT spectrum of the on-board microphones</td><td><code>components/SpecAnalyzer/</code></td></tr>
   <tr><td>MusicPlayer</td><td>Plays local MP3 files from <code>/spiffs/music</code> with a spectrum view</td><td><code>components/MusicPlayer/</code></td></tr>
-  <tr><td>Camera</td><td>OV5647 MIPI CSI preview, scaled by the PPA to fill the landscape panel</td><td><code>components/Camera/</code></td></tr>
+  <tr><td>Camera (optional)</td><td>OV5647 MIPI CSI preview, scaled by the PPA to fill the landscape panel</td><td><code>components/Camera/</code></td></tr>
   <tr><td>VideoPlayer</td><td>Full-screen AVI/MJPEG playback from the SD card, with audio when available</td><td><code>components/VideoPlayer/</code></td></tr>
   <tr><td>UART</td><td>RS485/RS232 serial terminal with selectable baud rate, frame format and HEX send/receive</td><td><code>components/UartViewer/</code></td></tr>
   <tr><td>CAN</td><td>TWAI terminal, 125 kbit/s to 1 Mbit/s; reports bus state</td><td><code>components/CANViewer/</code></td></tr>
@@ -111,7 +125,11 @@ In addition, `components/brookesia_core/` is the local ESP-Brookesia core, and `
 4. Copy MJPEG-encoded `.avi` videos to the `avi/` folder on the SD card, insert the card and play them in **VideoPlayer**.
 5. Use the **UART** and **CAN** apps with external RS485/RS232 or CAN devices to send and receive data; parameters are set inside each app.
 
+Wi-Fi stores up to eight networks. Adding a network when the list is full removes an existing entry first. After a disconnect or failed switch, the device retries network selection after 30 seconds if Wi-Fi is enabled, saved networks exist and the connection is idle.
+
 ## 🎙️ Voice interaction
+
+AIChats uses ES8389 DAC feedback as the AEC reference. The [audio configuration](components/board_overlays/esp32_p4_wifi6_db_touch_lcd_7c/audio_aec.yaml) labels the four I2S1 TDM slots `FL,RE,FR,NA`. During capture, look for `map: 0,2,1` in the `TDM slot peaks` log. This maps the two microphones followed by the reference. Compare slot `[1]` peaks during playback and silence to check that the reference follows playback.
 
 Once AIChats is activated and in standby, say the wake word **"Ni Hao Xiao Zhi" (你好小智)** or tap the emoji on screen to start a conversation.
 
@@ -125,7 +143,7 @@ Once AIChats is activated and in standby, say the wake word **"Ni Hao Xiao Zhi" 
 </table>
 
 > [!NOTE]
-> The firmware does not register any MCP tools yet, so Xiaozhi cannot control device functions such as volume, brightness or the camera by voice.
+> Xiaozhi registers the `self.camera.explain_image` tool only when camera support is enabled.
 
 ### Change the wake word
 

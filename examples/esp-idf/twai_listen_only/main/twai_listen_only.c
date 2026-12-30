@@ -14,7 +14,6 @@
 
 #define TWAI_LISTENER_TX_GPIO   CONFIG_EXAMPLE_TWAI_TX_GPIO  // Normal mode needs TX pin to send ACK
 #define TWAI_LISTENER_RX_GPIO   CONFIG_EXAMPLE_TWAI_RX_GPIO
-#define TWAI_BITRATE            1000000
 
 // Buffer for burst data handling
 #define POLL_DEPTH              200
@@ -94,7 +93,7 @@ void app_main(void)
             .quanta_clk_out = GPIO_NUM_NC,
             .bus_off_indicator = GPIO_NUM_NC,
         },
-        .bit_timing.bitrate = TWAI_BITRATE,
+        .bit_timing.bitrate = CONFIG_EXAMPLE_TWAI_BITRATE,
         .timestamp_resolution_hz = 1000000,
         .tx_queue_depth = 1,                // Required when TX pin is used, even if no frame is sent
         .flags.enable_listen_only = false,  // Normal mode, ACK frames from other nodes
@@ -117,6 +116,7 @@ void app_main(void)
 
     // Enable TWAI node
     ESP_ERROR_CHECK(twai_node_enable(twai_listener_ctx.node_hdl));
+    ESP_LOGI(TAG, "TWAI listener started at %d bit/s", CONFIG_EXAMPLE_TWAI_BITRATE);
     ESP_LOGI(TAG, "TWAI start listening...");
 
     // Main loop - process all buffered data when signaled

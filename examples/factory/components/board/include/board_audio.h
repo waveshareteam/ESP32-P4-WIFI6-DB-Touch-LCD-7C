@@ -84,6 +84,15 @@ esp_err_t board_audio_get_mic_layout(board_mic_layout_t *layout);
 esp_err_t board_codec_mute_set(bool enable);
 
 /**
+ * @brief Player get mute state.
+ *
+ * @return
+ *    - true: Output is muted
+ *    - false: Output is unmuted
+ */
+bool board_codec_mute_get(void);
+
+/**
  * @brief Player set volume.
  *
  * @param volume: volume set
@@ -240,6 +249,19 @@ esp_err_t board_player_init(void);
  *      - Others: Fail
  */
 esp_err_t board_player_del(void);
+
+/**
+ * @brief Reopen the output codec using the audio player's last track format.
+ *
+ * Restores the player's own sample rate, bit depth, and channel mode even if
+ * another app (such as XiaozhiApp or SpecAnalyzer) reconfigured the codec
+ * while the player was paused.
+ *
+ * @return
+ *      - ESP_OK: Success
+ *      - Others: Fail
+ */
+esp_err_t board_player_resume_codec(void);
 
 /**
  * @brief Initialize a file iterator instance

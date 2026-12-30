@@ -17,7 +17,6 @@
 #define TWAI_SENDER_TX_GPIO     CONFIG_EXAMPLE_TWAI_TX_GPIO
 #define TWAI_SENDER_RX_GPIO     CONFIG_EXAMPLE_TWAI_RX_GPIO
 #define TWAI_QUEUE_DEPTH        10
-#define TWAI_BITRATE            1000000
 
 // Message IDs
 #define TWAI_DATA_ID            0x100
@@ -62,7 +61,7 @@ void app_main(void)
             .bus_off_indicator = GPIO_NUM_NC,
         },
         .bit_timing = {
-            .bitrate = TWAI_BITRATE,
+            .bitrate = CONFIG_EXAMPLE_TWAI_BITRATE,
         },
         .fail_retry_cnt = 3,
         .tx_queue_depth = TWAI_QUEUE_DEPTH,
@@ -80,7 +79,7 @@ void app_main(void)
 
     // Enable TWAI node
     ESP_ERROR_CHECK(twai_node_enable(sender_node));
-    ESP_LOGI(TAG, "TWAI Sender started successfully");
+    ESP_LOGI(TAG, "TWAI Sender started at %d bit/s", CONFIG_EXAMPLE_TWAI_BITRATE);
     ESP_LOGI(TAG, "Sending messages with IDs: 0x%03X (data), 0x%03X (heartbeat)",  TWAI_DATA_ID, TWAI_HEARTBEAT_ID);
 
     while (1) {

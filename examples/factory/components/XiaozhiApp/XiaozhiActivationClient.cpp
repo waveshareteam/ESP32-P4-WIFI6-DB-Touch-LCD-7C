@@ -50,13 +50,6 @@ struct HttpContext {
     const std::atomic<bool> *cancelled = nullptr;
 };
 
-void copyString(char *destination, size_t capacity, const char *source)
-{
-    if (destination && capacity > 0) {
-        snprintf(destination, capacity, "%s", source ? source : "");
-    }
-}
-
 esp_err_t httpEventHandler(esp_http_client_event_t *event)
 {
     auto *context = static_cast<HttpContext *>(event->user_data);
@@ -99,6 +92,40 @@ uint32_t responseCapacity()
 {
     return CONFIG_XIAOZHI_INFO_MAX_RESPONSE_SIZE > 0 ?
            CONFIG_XIAOZHI_INFO_MAX_RESPONSE_SIZE : 8192;
+}
+
+esp_err_t storeJsonConfigToNvs(const char *ns, const cJSON *config)
+{
+    if (!ns || !cJSON_IsObject(config)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t handle = 0;
+    esp_err_t ret = nvs_open(ns, NVS_READWRITE, &handle);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = nvs_erase_all(handle);
+    if (ret == ESP_OK) {
+        const cJSON *item = nullptr;
+        cJSON_ArrayForEach(item, config) {
+            if (!item->string) {
+                continue;
+            }
+            if (cJSON_IsString(item) && item->valuestring) {
+                ret = nvs_set_str(handle, item->string, item->valuestring);
+            } else if (cJSON_IsNumber(item)) {
+                ret = nvs_set_i32(handle, item->string, item->valueint);
+            }
+            if (ret != ESP_OK) {
+                break;
+            }
+        }
+    }
+    if (ret == ESP_OK) {
+        ret = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return ret;
 }
 
 } // namespace
@@ -499,12 +526,30 @@ esp_err_t XiaozhiActivationClient::fetchInfo(Info &out)
         }
     }
 
+    cJSON *mqtt = cJSON_GetObjectItem(root, "mqtt");
+    if (cJSON_IsObject(mqtt)) {
+        cJSON *endpoint = cJSON_GetObjectItem(mqtt, "endpoint");
+        if (cJSON_IsString(endpoint) && endpoint->valuestring[0] != '\0') {
+            ret = storeJsonConfigToNvs("mqtt", mqtt);
+            if (ret != ESP_OK) {
+                cJSON_Delete(root);
+                return ret;
+            }
+            out.has_mqtt_config = true;
+        }
+    }
+
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(websocket)) {
         cJSON *url = cJSON_GetObjectItem(websocket, "url");
         cJSON *token = cJSON_GetObjectItem(websocket, "token");
         cJSON *version = cJSON_GetObjectItem(websocket, "version");
         if (cJSON_IsString(url) && url->valuestring[0] != '\0') {
+            ret = storeJsonConfigToNvs("websocket", websocket);
+            if (ret != ESP_OK) {
+                cJSON_Delete(root);
+                return ret;
+            }
             out.websocket_url = url->valuestring;
             out.has_websocket_config = true;
         }

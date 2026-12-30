@@ -18,3 +18,13 @@ idf_build_set_property(MINIMAL_BUILD ON)
 # TODO(theme): themes disabled; the version is left unset. Restore PROJECT_VER "2.0.0" to re-enable.
 # set(PROJECT_VER "2.0.0")
 project(esp-brookesia)
+
+if(CONFIG_FACTORY_NO_CAMERA)
+    # gen_skip removes the device, but these components still force-link detection hooks.
+    foreach(component espressif__esp_cam_sensor espressif__esp_ipa)
+        idf_component_get_property(lib ${component} COMPONENT_LIB)
+        get_target_property(links ${lib} INTERFACE_LINK_LIBRARIES)
+        list(FILTER links EXCLUDE REGEX "^-u .*detect")
+        set_property(TARGET ${lib} PROPERTY INTERFACE_LINK_LIBRARIES "${links}")
+    endforeach()
+endif()

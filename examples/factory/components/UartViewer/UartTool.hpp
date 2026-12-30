@@ -74,7 +74,10 @@ private:
     bool _narrow_layout = false;
     bool _landscape = false;
     int _root_pad = 0;
+    int _root_bottom_pad = 0;
     int _keyboard_h = 0;
+    lv_point_t _ta_press_point = {};
+    bool _ta_press_valid = false;
     int _layout_w = 0;
     int _layout_h = 0;
     bool _layout_update_pending = false;

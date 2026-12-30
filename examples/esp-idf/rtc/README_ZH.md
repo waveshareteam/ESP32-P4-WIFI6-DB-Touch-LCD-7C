@@ -16,8 +16,9 @@
 6. 测试 Offset 和 RAM 寄存器读写，并恢复 RAM 原值。
 7. 设置 Alarm，读取 Alarm 配置，等待 Alarm Flag 和 GPIO20 中断。
 8. 启动 5 秒、1 Hz Timer，测试倒计时、Timer Flag、清除 Flag 和 GPIO20 中断。
-9. 执行软件复位，并验证复位后仍可读取 RTC。
-10. 所有测试完成后，每秒输出一次 RTC 当前时间。
+9. 所有测试完成后，每秒输出一次 RTC 当前时间。
+
+启动测试跳过软件复位，以保留由备用电池维持的日期和时间。
 
 Offset 和 RAM 没有独立的组件 API，示例通过组件公开的通用寄存器读写接口测试。
 
@@ -61,8 +62,7 @@ I (...) rtc_test: PASS: alarm GPIO20 interrupt
 I (...) rtc_test: PASS: timer countdown
 I (...) rtc_test: PASS: timer flag trigger
 I (...) rtc_test: PASS: timer GPIO20 interrupt
-I (...) rtc_test: PASS: RTC readable after reset
-I (...) rtc_test: All exposed PCF85063A function tests finished
+I (...) rtc_test: PCF85063A function tests finished
 I (...) rtc_test: Starting 1-second RTC time output
 I (...) rtc_test: RTC time:  2026.7.29  3 14:30:0
 ```

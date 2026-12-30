@@ -19,6 +19,10 @@ idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c
 idf.py build flash monitor
 ```
 
+The default CAN bitrate is 250 kbit/s. To change it, run `idf.py menuconfig`
+and set `Example Configuration → TWAI bitrate (bit/s)`. Use the same CAN
+bitrate on all nodes.
+
 ## Expected Result
 
 The serial monitor logs each filtered frame and bus errors.

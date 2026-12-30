@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <string>
 
 #include "cJSON.h"
@@ -52,9 +53,9 @@ struct Asset {
     size_t size;
 };
 
+std::mutex s_partition_mutex;
 std::atomic<bool> s_downloading{false};
 std::atomic<bool> s_download_started{false};
-std::atomic<bool> s_loading{false};
 bool s_loaded = false;
 const uint8_t *s_root = nullptr; // PSRAM copy of the package; lives for the rest of the run
 std::map<std::string, Asset> s_assets;
@@ -74,7 +75,7 @@ uint32_t checksumBytes(const uint8_t *data, size_t length)
 const uint8_t *assetData(const char *name, size_t &size)
 {
     auto it = s_assets.find(name);
-    if (it == s_assets.end()) {
+    if (it == s_assets.end() || !s_root || it->second.size < 2) {
         return nullptr;
     }
     const uint8_t *data = s_root + it->second.offset;
@@ -82,7 +83,7 @@ const uint8_t *assetData(const char *name, size_t &size)
         ESP_LOGE(TAG, "Asset %s has no valid magic", name);
         return nullptr;
     }
-    size = it->second.size;
+    size = it->second.size - 2;
     return data + 2;
 }
 
@@ -120,10 +121,10 @@ void parseSkin(cJSON *skin, Skin &out)
     if (cJSON_IsString(background_image)) {
         size_t size = 0;
         const uint8_t *data = assetData(background_image->valuestring, size);
-        if (data) {
+        if (data && size >= sizeof(lv_img_dsc_t)) {
             out.background_image = cbin_img_dsc_create(const_cast<uint8_t *>(data));
         } else {
-            ESP_LOGW(TAG, "Background image %s is missing", background_image->valuestring);
+            ESP_LOGW(TAG, "Background image %s is missing or invalid", background_image->valuestring);
         }
     }
 }
@@ -179,17 +180,25 @@ bool mapAndParse()
         return false;
     }
 
+    auto release_partial = [&]() {
+        s_assets.clear();
+        heap_caps_free(copy);
+        s_root = nullptr;
+    };
+
     s_assets.clear();
     const size_t table_size = files * sizeof(TableEntry);
+    const size_t data_base = HEADER_SIZE + table_size;
     for (uint32_t i = 0; i < files; ++i) {
         TableEntry entry;
         memcpy(&entry, s_root + HEADER_SIZE + i * sizeof(TableEntry), sizeof(entry));
         entry.name[sizeof(entry.name) - 1] = '\0';
-        const size_t offset = HEADER_SIZE + table_size + entry.offset;
-        if (offset + entry.size > map_size) {
+        if (entry.offset > map_size - data_base ||
+                entry.size > map_size - data_base - entry.offset) {
             ESP_LOGW(TAG, "Asset %s lies outside the package", entry.name);
             continue;
         }
+        const size_t offset = data_base + entry.offset;
         s_assets[entry.name] = {offset, entry.size};
     }
 
@@ -197,11 +206,13 @@ bool mapAndParse()
     const uint8_t *index_data = assetData("index.json", index_size);
     if (!index_data) {
         ESP_LOGE(TAG, "index.json is missing");
+        release_partial();
         return false;
     }
     cJSON *root = cJSON_ParseWithLength(reinterpret_cast<const char *>(index_data), index_size);
     if (!root) {
         ESP_LOGE(TAG, "index.json is not valid");
+        release_partial();
         return false;
     }
 
@@ -209,6 +220,7 @@ bool mapAndParse()
     if (cJSON_IsNumber(version) && version->valuedouble > 1) {
         ESP_LOGE(TAG, "Assets version %d is not supported", version->valueint);
         cJSON_Delete(root);
+        release_partial();
         return false;
     }
 
@@ -216,7 +228,7 @@ bool mapAndParse()
     if (cJSON_IsString(font)) {
         size_t size = 0;
         const uint8_t *data = assetData(font->valuestring, size);
-        if (data) {
+        if (data && size >= sizeof(lv_font_t)) {
             s_package.text_font = cbin_font_create(const_cast<uint8_t *>(data));
         }
         if (!s_package.text_font) {
@@ -280,7 +292,7 @@ esp_err_t downloadTo(const esp_partition_t *partition, const char *url)
     }
     const int64_t length = esp_http_client_fetch_headers(client);
     const int status = esp_http_client_get_status_code(client);
-    if (status != 200 || length < static_cast<int64_t>(HEADER_SIZE) || length > static_cast<int64_t>(partition->size)) {
+    if (status != 200 || length <= static_cast<int64_t>(HEADER_SIZE) || length > static_cast<int64_t>(partition->size)) {
         ESP_LOGE(TAG, "Download rejected: status=%d length=%lld (partition %lu)", status, static_cast<long long>(length),
                  static_cast<unsigned long>(partition->size));
         esp_http_client_close(client);
@@ -378,7 +390,12 @@ esp_err_t downloadTo(const esp_partition_t *partition, const char *url)
     }
     // The header goes in last, so an interrupted or corrupt download never looks like a package.
     if (ret == ESP_OK) {
-        ret = esp_partition_write(partition, 0, header, sizeof(header));
+        if (erased_sectors == 0) {
+            ret = esp_partition_erase_range(partition, 0, sector);
+        }
+        if (ret == ESP_OK) {
+            ret = esp_partition_write(partition, 0, header, sizeof(header));
+        }
     }
     return ret;
 }
@@ -415,14 +432,13 @@ void downloadTask(void *)
 
 const Package *load()
 {
+    std::lock_guard<std::mutex> lock(s_partition_mutex);
     if (s_downloading.load()) {
         return nullptr;
     }
     if (!s_loaded) {
         s_loaded = true;
-        s_loading.store(true);
         s_package_valid = mapAndParse();
-        s_loading.store(false);
     }
     return s_package_valid ? &s_package : nullptr;
 }
@@ -444,10 +460,10 @@ bool setDownloadUrl(const char *url)
 
 void startPendingDownload()
 {
-    // The loaded package lives in a PSRAM copy, so rewriting the partition never disturbs fonts and
-    // images in use; a new package takes effect on the next boot. Only skip while the partition is
-    // being read, and download at most once per boot.
-    if (s_loading.load() || s_download_started.exchange(true)) {
+    // Serialize with load() so the partition is never erased while mapAndParse()
+    // is reading it.
+    std::lock_guard<std::mutex> lock(s_partition_mutex);
+    if (s_download_started.exchange(true)) {
         return;
     }
 

@@ -2,12 +2,22 @@
 
 #include "XiaozhiDeveloperTools.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <string>
 
+#ifndef CONFIG_FACTORY_NO_CAMERA
 #include "Camera.hpp"
+#include "esp_xiaozhi_camera.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#endif
 #include "SettingsStorage.hpp"
 #if XIAOZHI_THEME_ENABLED
 #include "XiaozhiAssets.hpp"
@@ -26,7 +36,6 @@
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_xiaozhi_camera.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
 
@@ -35,52 +44,192 @@ namespace {
 // Leave time for the tool reply and the spoken confirmation before the restart.
 constexpr uint64_t REBOOT_DELAY_US = 3 * 1000 * 1000;
 
+#ifndef CONFIG_FACTORY_NO_CAMERA
+struct ExplainImageJob {
+    std::string url;
+    std::string token;
+    std::string question;
+    std::mutex result_mutex;
+    std::string response;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> finished{false};
+    SemaphoreHandle_t done_sem = nullptr;
+
+    ~ExplainImageJob()
+    {
+        if (done_sem) {
+            vSemaphoreDelete(done_sem);
+            done_sem = nullptr;
+        }
+    }
+};
+
+constexpr uint32_t EXPLAIN_WORKER_STACK_SIZE = 12 * 1024;
+constexpr uint32_t EXPLAIN_WAIT_TIMEOUT_MS = 35000;
+constexpr size_t VISION_URL_CAPACITY = 512;
+constexpr size_t VISION_TOKEN_CAPACITY = 512;
+
 std::mutex camera_mutex;
 esp_xiaozhi_chat_handle_t camera_chat = 0;
+std::shared_ptr<ExplainImageJob> active_explain_job;
+std::atomic<bool> camera_visible{false};
+
+void explainImageWorker(void *arg)
+{
+    auto *job_holder = static_cast<std::shared_ptr<ExplainImageJob> *>(arg);
+    std::shared_ptr<ExplainImageJob> job = *job_holder;
+    delete job_holder;
+
+    std::string result = "Camera unavailable: chat is stopped";
+    if (!job->cancelled.load()) {
+        uint8_t *jpeg = nullptr;
+        size_t jpeg_len = 0;
+        Camera::CapturePreview preview;
+        esp_err_t ret = Camera::requestInstance()->captureJpeg(&jpeg, &jpeg_len, &preview);
+        if (ret != ESP_OK) {
+            result = "Camera capture failed or camera is busy";
+        } else {
+            // Only show the preview when XiaozhiApp is visible and the job has not been cancelled.
+            if (!job->cancelled.load() && camera_visible.load()) {
+                Camera::showCapturePreview(preview);
+            } else {
+                free(preview.pixels);
+                preview.pixels = nullptr;
+            }
+
+            if (!job->cancelled.load()) {
+                esp_xiaozhi_camera_config_t config = {};
+                config.explain_url = job->url.c_str();
+                config.explain_token = job->token.c_str();
+                esp_xiaozhi_camera_handle_t *camera = nullptr;
+                ret = esp_xiaozhi_camera_create(&config, &camera);
+                char *response = static_cast<char *>(
+                    heap_caps_calloc(1, 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                );
+                if (!response && ret == ESP_OK) {
+                    ret = ESP_ERR_NO_MEM;
+                }
+                if (ret == ESP_OK && !job->cancelled.load()) {
+                    esp_xiaozhi_camera_frame_t frame = {};
+                    frame.data = jpeg;
+                    frame.len = jpeg_len;
+                    ret = esp_xiaozhi_camera_explain(
+                        camera, &frame, job->question.c_str(), response, 4096, nullptr
+                    );
+                }
+                if (camera) {
+                    esp_xiaozhi_camera_destroy(camera);
+                }
+                if (job->cancelled.load()) {
+                    result = "Camera unavailable: chat is stopped";
+                } else if (ret != ESP_OK) {
+                    result = "Vision upload failed";
+                } else {
+                    result.assign(response ? response : "");
+                }
+                free(response);
+            }
+            free(jpeg);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(job->result_mutex);
+        job->response = std::move(result);
+    }
+    {
+        std::lock_guard<std::mutex> lock(camera_mutex);
+        if (active_explain_job == job) {
+            active_explain_job.reset();
+        }
+    }
+    job->finished.store(true);
+    if (job->done_sem) {
+        xSemaphoreGive(job->done_sem);
+    }
+    job.reset();
+    vTaskDeleteWithCaps(nullptr);
+}
+#endif
 std::mutex reboot_mutex;
 esp_timer_handle_t reboot_timer = nullptr;
 
+#ifndef CONFIG_FACTORY_NO_CAMERA
 esp_mcp_value_t explainImage(const esp_mcp_property_list_t *properties)
 {
-    std::lock_guard<std::mutex> lock(camera_mutex);
-    if (!camera_chat) return esp_mcp_value_create_string("Camera unavailable: chat is stopped");
     const char *question = esp_mcp_property_list_get_property_string(properties, "question");
-    if (!question || !question[0]) return esp_mcp_value_create_string("A question is required");
-    char url[256] = {};
-    char token[128] = {};
-    esp_err_t ret = esp_xiaozhi_chat_get_vision_explain(camera_chat, url, sizeof(url), token, sizeof(token));
-    if (ret != ESP_OK) return esp_mcp_value_create_string("Vision service is not available");
-    uint8_t *jpeg = nullptr;
-    size_t jpeg_len = 0;
-    Camera::CapturePreview preview;
-    ret = Camera::requestInstance()->captureJpeg(&jpeg, &jpeg_len, &preview);
-    if (ret != ESP_OK) return esp_mcp_value_create_string("Camera capture failed or camera is busy");
-    // Show the photo on screen while it is uploaded and described.
-    Camera::showCapturePreview(preview);
-    esp_xiaozhi_camera_config_t config = {};
-    config.explain_url = url;
-    config.explain_token = token;
-    esp_xiaozhi_camera_handle_t *camera = nullptr;
-    ret = esp_xiaozhi_camera_create(&config, &camera);
-    char *response = static_cast<char *>(heap_caps_calloc(1, 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!response && ret == ESP_OK) ret = ESP_ERR_NO_MEM;
-    if (ret == ESP_OK) {
-        esp_xiaozhi_camera_frame_t frame = {};
-        frame.data = jpeg;
-        frame.len = jpeg_len;
-        ret = esp_xiaozhi_camera_explain(camera, &frame, question, response, 4096, nullptr);
+    if (!question || !question[0]) {
+        return esp_mcp_value_create_string("A question is required");
     }
-    if (camera) esp_xiaozhi_camera_destroy(camera);
-    free(jpeg);
-    if (ret != ESP_OK) {
-        free(response);
+
+    auto job = std::make_shared<ExplainImageJob>();
+    job->done_sem = xSemaphoreCreateBinary();
+    if (!job->done_sem) {
+        return esp_mcp_value_create_string("Vision service is not available");
+    }
+    job->question = question;
+
+    {
+        std::lock_guard<std::mutex> lock(camera_mutex);
+        if (!camera_chat) {
+            return esp_mcp_value_create_string("Camera unavailable: chat is stopped");
+        }
+        if (active_explain_job) {
+            return esp_mcp_value_create_string("Camera capture failed or camera is busy");
+        }
+        std::string url(VISION_URL_CAPACITY, '\0');
+        std::string token(VISION_TOKEN_CAPACITY, '\0');
+        esp_err_t ret = esp_xiaozhi_chat_get_vision_explain(
+            camera_chat, url.data(), url.size(), token.data(), token.size()
+        );
+        if (ret != ESP_OK) {
+            return esp_mcp_value_create_string("Vision service is not available");
+        }
+        url.resize(std::strlen(url.c_str()));
+        token.resize(std::strlen(token.c_str()));
+        job->url = std::move(url);
+        job->token = std::move(token);
+        active_explain_job = job;
+    }
+
+    // Offload capture, preview and HTTPS upload to a dedicated PSRAM-stack worker so we never
+    // overflow the MQTT/WebSocket stack or deadlock against LVGL during XiaozhiApp::close().
+    auto *worker_arg = new (std::nothrow) std::shared_ptr<ExplainImageJob>(job);
+    if (!worker_arg ||
+            xTaskCreatePinnedToCoreWithCaps(
+                explainImageWorker,
+                "xiaozhi_vision",
+                EXPLAIN_WORKER_STACK_SIZE,
+                worker_arg,
+                4,
+                nullptr,
+                1,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+            ) != pdPASS) {
+        delete worker_arg;
+        std::lock_guard<std::mutex> lock(camera_mutex);
+        if (active_explain_job == job) {
+            active_explain_job.reset();
+        }
+        return esp_mcp_value_create_string("Vision service is not available");
+    }
+
+    if (xSemaphoreTake(job->done_sem, pdMS_TO_TICKS(EXPLAIN_WAIT_TIMEOUT_MS)) != pdTRUE) {
+        job->cancelled.store(true);
         return esp_mcp_value_create_string("Vision upload failed");
     }
-    esp_mcp_value_t result = esp_mcp_value_create_string(response);
-    free(response);
-    return result;
-}
+    if (job->cancelled.load() && !job->finished.load()) {
+        return esp_mcp_value_create_string("Camera unavailable: chat is stopped");
+    }
 
+    std::string response;
+    {
+        std::lock_guard<std::mutex> lock(job->result_mutex);
+        response = job->response;
+    }
+    return esp_mcp_value_create_string(response.c_str());
+}
+#endif
 esp_mcp_value_t jsonValue(cJSON *root)
 {
     char *text = root ? cJSON_PrintUnformatted(root) : nullptr;
@@ -98,6 +247,9 @@ esp_mcp_value_t setVolume(const esp_mcp_property_list_t *properties)
     if (value < settings_storage::VOLUME_MIN || value > settings_storage::VOLUME_MAX ||
             board_codec_volume_set(value, nullptr) != ESP_OK) {
         return esp_mcp_value_create_bool(false);
+    }
+    if (value > 0 && board_codec_mute_get()) {
+        (void)board_codec_mute_set(false);
     }
     settings_storage::saveVolume(value);
     return esp_mcp_value_create_bool(true);
@@ -217,6 +369,7 @@ esp_mcp_value_t getDeviceStatus(const esp_mcp_property_list_t *)
 
     cJSON *speaker = cJSON_AddObjectToObject(root, "audio_speaker");
     cJSON_AddNumberToObject(speaker, "volume", board_codec_volume_get());
+    cJSON_AddBoolToObject(speaker, "muted", board_codec_mute_get());
     cJSON *screen = cJSON_AddObjectToObject(root, "screen");
     cJSON_AddNumberToObject(screen, "brightness", board_display_brightness_get());
     cJSON_AddStringToObject(screen, "theme",
@@ -235,10 +388,11 @@ esp_mcp_value_t getDeviceStatus(const esp_mcp_property_list_t *)
 
 esp_mcp_value_t getStatus(const esp_mcp_property_list_t *)
 {
-    char status[192];
+    char status[224];
     std::snprintf(status, sizeof(status),
-                  "{\"volume\":%d,\"brightness\":%d,\"internal_free_bytes\":%lu,\"psram_free_bytes\":%lu}",
-                  board_codec_volume_get(), board_display_brightness_get(),
+                  "{\"volume\":%d,\"muted\":%s,\"brightness\":%d,\"internal_free_bytes\":%lu,\"psram_free_bytes\":%lu}",
+                  board_codec_volume_get(), board_codec_mute_get() ? "true" : "false",
+                  board_display_brightness_get(),
                   static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                   static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     return esp_mcp_value_create_string(status);
@@ -247,23 +401,26 @@ esp_mcp_value_t getStatus(const esp_mcp_property_list_t *)
 esp_mcp_value_t getWifiStatus(const esp_mcp_property_list_t *)
 {
     static constexpr const char *state_names[] = {"idle", "connecting", "associated", "connected"};
+    const bool enabled = board_wifi_service_is_enabled();
     board_wifi_link_t link = {};
     board_wifi_service_get_link(&link);
     const size_t state = static_cast<size_t>(link.state);
 
     cJSON *root = cJSON_CreateObject();
     if (!root) return esp_mcp_value_create_string("{}");
-    cJSON_AddBoolToObject(root, "enabled", board_wifi_service_is_enabled());
+    cJSON_AddBoolToObject(root, "enabled", enabled);
     cJSON_AddStringToObject(root, "state", state < sizeof(state_names) / sizeof(state_names[0]) ?
                             state_names[state] : "unknown");
     cJSON_AddStringToObject(root, "ssid", link.ssid);
 
-    esp_netif_ip_info_t ip_info = {};
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-        char ip[16];
-        std::snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
-        cJSON_AddStringToObject(root, "ip", ip);
+    if (enabled && link.state == BOARD_WIFI_LINK_GOT_IP) {
+        esp_netif_ip_info_t ip_info = {};
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+            char ip[16];
+            std::snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
+            cJSON_AddStringToObject(root, "ip", ip);
+        }
     }
     return jsonValue(root);
 }
@@ -353,18 +510,35 @@ esp_mcp_value_t getRtcTime(const esp_mcp_property_list_t *)
     return jsonValue(root);
 }
 
+unsigned daysInMonth(unsigned year, unsigned month)
+{
+    static constexpr unsigned days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) {
+        return 29;
+    }
+    return days[month - 1];
+}
+
 // Argument is "YYYY-MM-DD HH:MM:SS"; the weekday is derived from the date.
 esp_mcp_value_t setRtcTime(const esp_mcp_property_list_t *properties)
 {
     const char *text = esp_mcp_property_list_get_property_string(properties, "datetime");
     unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    if (!text || std::sscanf(text, "%u-%u-%u %u:%u:%u", &year, &month, &day, &hour, &minute, &second) != 6) {
+    char trailing = '\0';
+    if (!text ||
+            std::sscanf(text, "%u-%u-%u %u:%u:%u%c",
+                        &year, &month, &day, &hour, &minute, &second, &trailing) != 6) {
+        return esp_mcp_value_create_bool(false);
+    }
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 ||
+            day < 1 || day > daysInMonth(year, month) ||
+            hour > 23 || minute > 59 || second > 59) {
         return esp_mcp_value_create_bool(false);
     }
     static constexpr int month_offset[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    if (month < 1 || month > 12) {
-        return esp_mcp_value_create_bool(false);
-    }
     const int y = static_cast<int>(year) - (month < 3 ? 1 : 0);
     const int weekday = (y + y / 4 - y / 100 + y / 400 + month_offset[month - 1] + static_cast<int>(day)) % 7;
     board_rtc_time_t time = {};
@@ -375,7 +549,11 @@ esp_mcp_value_t setRtcTime(const esp_mcp_property_list_t *properties)
     time.hour = static_cast<uint8_t>(hour);
     time.minute = static_cast<uint8_t>(minute);
     time.second = static_cast<uint8_t>(second);
-    return esp_mcp_value_create_bool(board_rtc_set_time(&time) == ESP_OK);
+    if (board_rtc_set_time(&time) != ESP_OK) {
+        return esp_mcp_value_create_bool(false);
+    }
+    (void)board_rtc_sync_system_time();
+    return esp_mcp_value_create_bool(true);
 }
 
 void rebootTimerCallback(void *)
@@ -451,12 +629,30 @@ esp_err_t addTool(esp_mcp_t *mcp, const char *name, const char *description,
 
 } // namespace
 
+#ifndef CONFIG_FACTORY_NO_CAMERA
 void setXiaozhiDeveloperToolsChat(esp_xiaozhi_chat_handle_t chat)
 {
-    std::lock_guard<std::mutex> lock(camera_mutex);
-    camera_chat = chat;
+    std::shared_ptr<ExplainImageJob> job_to_cancel;
+    {
+        std::lock_guard<std::mutex> lock(camera_mutex);
+        camera_chat = chat;
+        if (chat == 0) {
+            job_to_cancel = active_explain_job;
+        }
+    }
+    if (job_to_cancel) {
+        job_to_cancel->cancelled.store(true);
+        if (job_to_cancel->done_sem) {
+            xSemaphoreGive(job_to_cancel->done_sem);
+        }
+    }
 }
 
+void setXiaozhiDeveloperToolsVisible(bool visible)
+{
+    camera_visible.store(visible);
+}
+#endif
 esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
 {
     if (!mcp) {
@@ -509,7 +705,11 @@ esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
         ret = esp_mcp_tool_add_property(led_tool, led_index);
         if (ret == ESP_OK) {
             ret = esp_mcp_tool_add_property(led_tool, led_on);
+            if (ret != ESP_OK) {
+                esp_mcp_property_destroy(led_on);
+            }
         } else {
+            esp_mcp_property_destroy(led_index);
             esp_mcp_property_destroy(led_on);
         }
         if (ret == ESP_OK) ret = esp_mcp_add_tool(mcp, led_tool);
@@ -529,6 +729,7 @@ esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
     if (ret != ESP_OK) return ret;
     ret = addTool(mcp, "device.system.reboot","Restart the device after a few seconds. Only call this when the user explicitly asks to restart.",reboot);
     if (ret != ESP_OK) return ret;
+#ifndef CONFIG_FACTORY_NO_CAMERA
     esp_mcp_tool_t *tool = esp_mcp_tool_create("self.camera.explain_image", "Take a photo and answer a question about it.", explainImage);
     if (!tool) return ESP_ERR_NO_MEM;
     ret = esp_mcp_tool_set_task_support(tool, "forbidden");
@@ -549,6 +750,7 @@ esp_err_t registerXiaozhiDeveloperTools(esp_mcp_t *mcp)
     }
     ret = esp_mcp_add_tool(mcp, tool);
     if (ret != ESP_OK) esp_mcp_tool_destroy(tool);
+#endif
     return ret;
 }
 

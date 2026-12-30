@@ -57,6 +57,14 @@ protected:
     bool cleanResource(void) override;
 
 private:
+    static constexpr size_t MAX_TOUCH_POINTS = 5;
+
+    struct StrokeSlot {
+        bool active = false;
+        uint8_t track_id = 0;
+        lv_point_t last_point = {0, 0};
+    };
+
     static Drawpanel *_instance;
 
     /**
@@ -75,22 +83,29 @@ private:
     void releaseCanvas(void);
 
     /**
-     * @brief Paint a round dot at `point` (used for the first sample of a stroke)
+     * @brief End all active multi-touch strokes
      */
-    void drawDot(const lv_point_t &point);
+    void resetStrokes(void);
 
     /**
-     * @brief Paint a round-capped line from `from` to `to`
+     * @brief Queue a round dot at `point` onto `layer`
      */
-    void drawSegment(const lv_point_t &from, const lv_point_t &to);
+    void queueDot(lv_layer_t &layer, const lv_point_t &point, uint32_t color);
 
     /**
-     * @brief Run the queued draw tasks of `layer` and invalidate only `dirty`
-     *
-     * @param layer Layer initialized by `lv_canvas_init_layer()`
-     * @param dirty Area to redraw, in canvas-local coordinates
+     * @brief Queue a round-capped line from `from` to `to` onto `layer`
      */
-    void flushLayer(lv_layer_t &layer, const lv_area_t &dirty);
+    void queueSegment(lv_layer_t &layer, const lv_point_t &from, const lv_point_t &to, uint32_t color);
+
+    /**
+     * @brief Run the queued draw tasks of `layer` and invalidate only the dirty areas
+     */
+    void flushLayer(lv_layer_t &layer, const lv_area_t *dirty_areas, size_t dirty_count);
+
+    /**
+     * @brief Process all active touch points from the GT911 driver (falls back to single-point)
+     */
+    void processTouchPoints(lv_indev_t *indev, bool pressed_event);
 
     /**
      * @brief Touch event callback for drawing on the canvas
@@ -102,8 +117,7 @@ private:
     lv_obj_t *_canvas;
     lv_draw_buf_t _draw_buf;
     void *_canvas_mem;
-    bool _stroke_active;
-    lv_point_t _last_point;
+    StrokeSlot _strokes[MAX_TOUCH_POINTS];
 };
 
 } // namespace esp_brookesia::apps

@@ -54,7 +54,11 @@ CanToolConfig can_tool_config_load()
     nvs_handle_t handle;
     const esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err != ESP_OK) {
-        ESP_UTILS_LOGW("NVS open failed (%s), use defaults", esp_err_to_name(err));
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            ESP_UTILS_LOGI("No saved CAN config in NVS, use defaults");
+        } else {
+            ESP_UTILS_LOGW("NVS open failed (%s), use defaults", esp_err_to_name(err));
+        }
         return config;
     }
 

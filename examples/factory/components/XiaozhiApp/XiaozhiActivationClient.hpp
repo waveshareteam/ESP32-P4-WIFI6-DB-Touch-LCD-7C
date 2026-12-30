@@ -27,6 +27,7 @@ public:
         int http_status = 0;
         int timeout_ms = 0;
         bool factory_identity = false;
+        bool has_mqtt_config = false;
         bool has_websocket_config = false;
         int websocket_version = 1;
         std::string websocket_url;

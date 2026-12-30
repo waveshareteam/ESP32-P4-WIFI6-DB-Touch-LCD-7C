@@ -8,6 +8,7 @@
 #include "XiaozhiActivationClient.hpp"
 #include "XiaozhiActivationPrompt.hpp"
 #include "XiaozhiAudioProcessor.hpp"
+#include "XiaozhiDeveloperTools.hpp"
 #include "XiaozhiLocalization.hpp"
 #if XIAOZHI_THEME_ENABLED
 #include "XiaozhiAssets.hpp"
@@ -28,7 +29,7 @@
 #include "esp_netif.h"
 #include "esp_netif_ip_addr.h"
 #include "esp_timer.h"
-#include "esp_xiaozhi_info.h"
+#include "esp_wifi.h"
 #include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 #ifdef ESP_UTILS_LOG_TAG
@@ -82,7 +83,7 @@ constexpr size_t MAX_SERVER_PCM_BYTES =
 bool netifHasIpv4(const char *if_key)
 {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey(if_key);
-    if (!netif) {
+    if (!netif || !esp_netif_is_netif_up(netif)) {
         return false;
     }
     esp_netif_ip_info_t info = {};
@@ -91,8 +92,39 @@ bool netifHasIpv4(const char *if_key)
 
 void copyString(char *destination, size_t capacity, const char *source)
 {
-    if (destination && capacity > 0) {
-        snprintf(destination, capacity, "%s", source ? source : "");
+    if (!destination || capacity == 0) {
+        return;
+    }
+    if (!source) {
+        destination[0] = '\0';
+        return;
+    }
+    int written = snprintf(destination, capacity, "%s", source);
+    if (written < 0) {
+        destination[0] = '\0';
+        return;
+    }
+    // If truncated, trim any trailing incomplete UTF-8 multi-byte sequence.
+    if (static_cast<size_t>(written) >= capacity) {
+        size_t len = capacity - 1;
+        while (len > 0 && (static_cast<uint8_t>(destination[len - 1]) & 0xC0) == 0x80) {
+            --len;
+        }
+        if (len > 0) {
+            uint8_t lead = static_cast<uint8_t>(destination[len - 1]);
+            size_t seq_len = 1;
+            if ((lead & 0xE0) == 0xC0) {
+                seq_len = 2;
+            } else if ((lead & 0xF0) == 0xE0) {
+                seq_len = 3;
+            } else if ((lead & 0xF8) == 0xF0) {
+                seq_len = 4;
+            }
+            if ((capacity - 1) - (len - 1) < seq_len) {
+                --len;
+            }
+        }
+        destination[len] = '\0';
     }
 }
 
@@ -119,6 +151,9 @@ void setWifiLowLatency(bool enable)
     }
     const esp_err_t ret = board_wifi_set_low_latency(enable);
     if (ret != ESP_OK) {
+        if (!enable && (ret == ESP_ERR_WIFI_NOT_STARTED || ret == ESP_ERR_WIFI_NOT_INIT)) {
+            low_latency = false;
+        }
         ESP_UTILS_LOGW("Set Wi-Fi power save failed: %s", esp_err_to_name(ret));
         return;
     }
@@ -238,21 +273,6 @@ private:
     std::atomic<uint32_t> *_counter = nullptr;
 };
 
-class ScopedXiaozhiInfo {
-public:
-    ScopedXiaozhiInfo() = default;
-
-    ~ScopedXiaozhiInfo()
-    {
-        (void)esp_xiaozhi_chat_free_info(&value);
-    }
-
-    esp_xiaozhi_chat_info_t value = {};
-
-    ScopedXiaozhiInfo(const ScopedXiaozhiInfo &) = delete;
-    ScopedXiaozhiInfo &operator=(const ScopedXiaozhiInfo &) = delete;
-};
-
 } // namespace
 
 XiaozhiApp *XiaozhiApp::_instance = nullptr;
@@ -297,6 +317,9 @@ bool XiaozhiApp::run()
     }
     createUi();
     _visible.store(true);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(true);
+#endif
     updateNetworkState();
     ControlEvent event = {};
     event.type = ControlEventType::AppVisible;
@@ -307,24 +330,28 @@ bool XiaozhiApp::run()
 bool XiaozhiApp::back()
 {
     _visible.store(false);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(false);
+#endif
+    finishPreroll(ESP_ERR_INVALID_STATE);
     if (_activation_prompt) {
         _activation_prompt->cancel();
     }
     if (_activation_client) {
         _activation_client->cancel();
     }
-    ControlEvent event = {};
-    event.type = ControlEventType::AppHidden;
-    event.flag = true;
-    if (!postControlEvent(event, true)) {
-        return false;
-    }
+    // notifyCoreClosed() synchronously invokes close(), which performs the
+    // single synchronized AppHidden(value=1) teardown and UI destruction.
     return notifyCoreClosed();
 }
 
 bool XiaozhiApp::close()
 {
     _visible.store(false);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(false);
+#endif
+    finishPreroll(ESP_ERR_INVALID_STATE);
     if (_activation_prompt) {
         _activation_prompt->cancel();
     }
@@ -337,8 +364,16 @@ bool XiaozhiApp::close()
     // Ask the control task, which owns the protocol, to drop the session too.
     event.value = 1;
     const bool posted = postControlEvent(event, true);
+    if (!posted) {
+        ESP_UTILS_LOGW("Timed out waiting for Xiaozhi close teardown; finishing UI close");
+    }
+    if (_activation_prompt) {
+        (void)_activation_prompt->stopAndWait(500);
+    }
     destroyUi();
-    return posted;
+    // Always return true after destroying the UI so Brookesia restores the
+    // home screen instead of stranding the user on a blank screen.
+    return true;
 }
 
 bool XiaozhiApp::init()
@@ -380,7 +415,10 @@ bool XiaozhiApp::init()
     _control_exited = _control_exited ? _control_exited : xSemaphoreCreateBinary();
     _preroll_done = _preroll_done ? _preroll_done : xSemaphoreCreateBinary();
     _control_queue = _control_queue ? _control_queue :
-                     xQueueCreate(CONTROL_QUEUE_LENGTH, sizeof(ControlEvent));
+                     xQueueCreateWithCaps(
+                         CONTROL_QUEUE_LENGTH, sizeof(ControlEvent),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                     );
     _pcm_queue = _pcm_queue ? _pcm_queue :
                  xQueueCreateWithCaps(
                      PCM_QUEUE_LENGTH, sizeof(PcmFrame),
@@ -428,6 +466,30 @@ bool XiaozhiApp::init()
         if (ret != ESP_OK) {
             setError(ret, "Register network event handler");
             return false;
+        }
+    }
+    if (!_wifi_service_subscribed) {
+        // Subscribed once for the singleton's lifetime: unsubscribing by event id
+        // on the shared hub would also drop other apps' subscriptions.
+        ret = board_wifi_service_subscribe(
+            BOARD_WIFI_EVENT_ANY,
+            [](const adf_event_t *event, void *ctx) {
+                auto *instance = static_cast<XiaozhiApp *>(ctx);
+                if (instance && event) {
+                    instance->handleWifiServiceEvent(
+                        event->event_id, event->payload, event->payload_len
+                    );
+                }
+            },
+            this
+        );
+        if (ret != ESP_OK) {
+            ESP_UTILS_LOGW(
+                "Subscribe Wi-Fi service events failed: %s",
+                esp_err_to_name(ret)
+            );
+        } else {
+            _wifi_service_subscribed = true;
         }
     }
 
@@ -493,6 +555,10 @@ bool XiaozhiApp::deinit()
     }
 
     _visible.store(false);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(false);
+#endif
+    finishPreroll(ESP_ERR_INVALID_STATE);
     bool was_shutdown = _shutdown.exchange(true);
     if (_activation_prompt) {
         _activation_prompt->cancel();
@@ -527,6 +593,7 @@ bool XiaozhiApp::deinit()
         ESP_UTILS_LOGE("Xiaozhi control task did not stop cleanly");
         return finish_deinit(false);
     }
+    (void)board_button_register_boot_click_cb(nullptr, nullptr);
     if (_ip_event_instance) {
         esp_event_handler_instance_unregister(
             IP_EVENT, ESP_EVENT_ANY_ID, _ip_event_instance
@@ -549,7 +616,6 @@ bool XiaozhiApp::deinit()
     // semaphore and queues are deleted.
     vTaskDelay(1);
 
-    (void)board_button_register_boot_click_cb(nullptr, nullptr);
     destroyUi();
     delete _ui;
     _ui = nullptr;
@@ -569,7 +635,7 @@ bool XiaozhiApp::deinit()
         _pcm_queue = nullptr;
     }
     if (_control_queue) {
-        vQueueDelete(_control_queue);
+        vQueueDeleteWithCaps(_control_queue);
         _control_queue = nullptr;
     }
     if (_control_exited) {
@@ -602,21 +668,33 @@ bool XiaozhiApp::deinit()
 bool XiaozhiApp::pause()
 {
     _visible.store(false);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(false);
+#endif
+    finishPreroll(ESP_ERR_INVALID_STATE);
     if (_activation_prompt) {
         _activation_prompt->cancel();
     }
     if (_activation_client) {
         _activation_client->cancel();
     }
+    if (_ui_timer) {
+        lv_timer_pause(_ui_timer);
+    }
+    if (_ui) {
+        _ui->pause();
+    }
     ControlEvent event = {};
     event.type = ControlEventType::AppHidden;
     event.flag = true;
-    const bool wait_for_ack = _chat_started.load();
+    const bool wait_for_ack = _chat_started.load() || _audio_tasks_running.load();
     if (!postControlEvent(event, wait_for_ack)) {
-        return false;
+        ESP_UTILS_LOGW("Timed out waiting for Xiaozhi pause teardown");
     }
-    if (_ui_timer) {
-        lv_timer_pause(_ui_timer);
+    // Wait for any activation prompt task to finish its codec cleanup before
+    // another foreground audio app can open the shared ES8389 codec.
+    if (_activation_prompt) {
+        (void)_activation_prompt->stopAndWait(500);
     }
     return true;
 }
@@ -627,8 +705,14 @@ bool XiaozhiApp::resume()
         createUi();
     }
     _visible.store(true);
+#ifndef CONFIG_FACTORY_NO_CAMERA
+    setXiaozhiDeveloperToolsVisible(true);
+#endif
     if (_activation_client) {
         _activation_client->resetCancel();
+    }
+    if (_ui) {
+        _ui->resume();
     }
     if (_ui_timer) {
         lv_timer_resume(_ui_timer);
@@ -675,7 +759,8 @@ void XiaozhiApp::destroyUi()
     }
     const bool locked = board_display_lock(-1);
     if (!locked) {
-        ESP_UTILS_LOGW("Unable to lock LVGL while destroying Xiaozhi UI");
+        ESP_UTILS_LOGE("Unable to lock LVGL while destroying Xiaozhi UI");
+        return;
     }
     if (_ui_timer) {
         lv_timer_delete(_ui_timer);
@@ -688,9 +773,7 @@ void XiaozhiApp::destroyUi()
         lv_obj_delete(_page_root);
         _page_root = nullptr;
     }
-    if (locked) {
-        board_display_unlock();
-    }
+    board_display_unlock();
 }
 
 void XiaozhiApp::refreshUi()
@@ -806,6 +889,11 @@ bool XiaozhiApp::announceActivation(bool force)
             _state.load() != State::ActivationRequired) {
         return false;
     }
+    // XiaozhiActivationPrompt closes the ES8389 codec when it finishes; stop
+    // any still-running voice tasks first so ensureAudioReady() reopens it.
+    if (_audio_tasks_running.load()) {
+        shutdownAudio();
+    }
     char code[sizeof(_activation_code)] = {};
     if (_state_mutex && xSemaphoreTake(_state_mutex, portMAX_DELAY) == pdTRUE) {
         copyString(code, sizeof(code), _activation_code);
@@ -866,12 +954,16 @@ bool XiaozhiApp::canPrepare() const
 
 bool XiaozhiApp::isNetworkReady() const
 {
-    return netifHasIpv4("WIFI_STA_DEF") || netifHasIpv4("ETH_DEF");
+    return board_wifi_service_is_connected() || netifHasIpv4("ETH_DEF");
 }
 
 void XiaozhiApp::updateNetworkState()
 {
-    bool ready = isNetworkReady();
+    postNetworkChanged(isNetworkReady(), false);
+}
+
+void XiaozhiApp::postNetworkChanged(bool ready, bool ip_changed)
+{
     if (!ready) {
         if (_activation_prompt) {
             _activation_prompt->cancel();
@@ -883,7 +975,48 @@ void XiaozhiApp::updateNetworkState()
     ControlEvent event = {};
     event.type = ControlEventType::NetworkChanged;
     event.flag = ready;
+    event.value = ip_changed ? 1 : 0;
     postControlEvent(event);
+}
+
+void XiaozhiApp::handleWifiServiceEvent(
+    uint16_t event_id,
+    const void *payload,
+    size_t payload_len
+)
+{
+    ScopedLifecycleAdmission lifecycle_user(_lifecycle_refs);
+    if (!lifecycle_user) {
+        return;
+    }
+    ScopedOptionalCounter async_user(&_async_post_users);
+    if (_shutdown.load() || _destroying.load() || _deinit_in_progress.load()) {
+        return;
+    }
+
+    switch (event_id) {
+    case BOARD_WIFI_EVENT_DISCONNECTED:
+    case BOARD_WIFI_EVENT_STA_LOST_IP:
+        // Do not rely on board_wifi_service_is_connected() here: XiaozhiApp may
+        // have subscribed before board_wifi's own link tracker, so s_link.state
+        // can still reflect the previous connection during this callback.
+        postNetworkChanged(netifHasIpv4("ETH_DEF"), false);
+        break;
+    case BOARD_WIFI_EVENT_STA_GOT_IP: {
+        bool has_ip = false;
+        if (payload && payload_len >= sizeof(ip_event_got_ip_t)) {
+            const auto *got_ip = static_cast<const ip_event_got_ip_t *>(payload);
+            has_ip = got_ip->ip_info.ip.addr != 0 &&
+                     board_wifi_service_is_enabled();
+        }
+        // ip_changed reconnect is already triggered from ipEventHandler() on
+        // IP_EVENT_STA_GOT_IP; avoid tearing down a just-restarted session twice.
+        postNetworkChanged(has_ip || isNetworkReady(), false);
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 bool XiaozhiApp::postControlEvent(const ControlEvent &event, bool wait_for_ack)
@@ -904,7 +1037,9 @@ bool XiaozhiApp::postControlEvent(const ControlEvent &event, bool wait_for_ack)
     if (!wait_for_ack) {
         bool best_effort =
             event.type == ControlEventType::ChatText ||
-            event.type == ControlEventType::Emotion;
+            event.type == ControlEventType::Emotion ||
+            event.type == ControlEventType::ActionPressed ||
+            event.type == ControlEventType::BootKey;
         TickType_t wait_ticks =
             best_effort ? 0 : pdMS_TO_TICKS(CONTROL_EVENT_POST_TIMEOUT_MS);
         bool queued = xQueueSend(_control_queue, &event, wait_ticks) == pdTRUE;
@@ -931,16 +1066,32 @@ bool XiaozhiApp::postControlEvent(const ControlEvent &event, bool wait_for_ack)
         xSemaphoreGive(_lifecycle_mutex);
         return false;
     }
+    ControlEvent tracked = event;
+    uint32_t my_ack_id = _next_ack_id.fetch_add(1);
+    if (my_ack_id == 0) {
+        my_ack_id = _next_ack_id.fetch_add(1);
+    }
+    tracked.ack_id = my_ack_id;
     xSemaphoreTake(_control_ack, 0);
     bool ok =
         xQueueSend(
-            _control_queue, &event, pdMS_TO_TICKS(LIFECYCLE_WAIT_MS)
+            _control_queue, &tracked, pdMS_TO_TICKS(LIFECYCLE_WAIT_MS)
         ) == pdTRUE;
     if (ok) {
-        ok =
-            xSemaphoreTake(
-                _control_ack, pdMS_TO_TICKS(LIFECYCLE_WAIT_MS)
-            ) == pdTRUE;
+        const TickType_t deadline =
+            xTaskGetTickCount() + pdMS_TO_TICKS(LIFECYCLE_WAIT_MS);
+        ok = false;
+        while (true) {
+            if (static_cast<int32_t>(_completed_ack_id.load() - my_ack_id) >= 0) {
+                ok = true;
+                break;
+            }
+            const TickType_t now = xTaskGetTickCount();
+            if (tickReached(now, deadline)) {
+                break;
+            }
+            (void)xSemaphoreTake(_control_ack, deadline - now);
+        }
     }
     xSemaphoreGive(_lifecycle_mutex);
     return ok;
@@ -956,7 +1107,8 @@ void XiaozhiApp::controlLoop()
                 exit_requested = true;
             } else {
                 handleControlEvent(event);
-                if (event.type == ControlEventType::AppHidden && _control_ack) {
+                if (event.ack_id != 0 && _control_ack) {
+                    _completed_ack_id.store(event.ack_id);
                     xSemaphoreGive(_control_ack);
                 }
             }
@@ -989,6 +1141,7 @@ void XiaozhiApp::controlLoop()
                 _uplink_started_tick.store(0);
                 closeChannel(true);
                 destroyChat();
+                shutdownAudio();
                 if (_network_ready.load()) {
                     setError(ESP_ERR_TIMEOUT, "Start Xiaozhi audio uplink");
                     schedulePrepare(RETRY_INTERVAL_MS);
@@ -1028,14 +1181,23 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
         handleAppVisible();
         break;
     case ControlEventType::AppHidden:
-        handleAppHidden(event.flag);
         if (event.value != 0) {
-            // App closed: release the transport; reopening reconnects from
-            // prepareChat() via AppVisible.
+            // App closed: stop the transport before shutdownAudio() waits for
+            // encodeAudio() to exit, avoiding stalls on blocked uplinks.
+            _visible.store(false);
+            setWifiLowLatency(false);
+            stopActivationPrompt();
+            setAudioModes(false, false);
+            closeChannel(true);
             destroyChat();
+            if (event.flag) {
+                shutdownAudio();
+            }
             setState(
                 _network_ready.load() ? State::Preparing : State::NetworkRequired
             );
+        } else {
+            handleAppHidden(event.flag);
         }
         break;
     case ControlEventType::NetworkChanged: {
@@ -1047,11 +1209,36 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
             closeChannel(false);
             destroyChat();
         } else if (was_ready) {
+            if (event.value != 0) {
+                // IP address changed (e.g. AP switch or DHCP reassignment): drop the
+                // stale transport so the app reconnects instead of holding a dead socket.
+                ESP_UTILS_LOGI("Network IP changed; restarting Xiaozhi transport");
+                closeChannel(false);
+                destroyChat();
+                if (_visible.load()) {
+                    if (_activation_client) {
+                        _activation_client->resetCancel();
+                    }
+                    if (_activation_phase == ActivationPhase::WaitingForBinding ||
+                            _activation_phase == ActivationPhase::BoundPendingSuccess) {
+                        setState(State::ActivationRequired);
+                        if (_activation_phase == ActivationPhase::WaitingForBinding) {
+                            announceActivation(false);
+                        }
+                    } else {
+                        setState(State::Preparing);
+                    }
+                    schedulePrepare(0);
+                }
+            }
             // Other IP events (e.g. IPv6 addresses) arrive while the network is
             // already usable; they must not disturb a running turn or wake a
             // hidden app. Visibility changes are handled by AppVisible.
             break;
         } else if (!_chat_started.load() && _visible.load()) {
+            if (_activation_client) {
+                _activation_client->resetCancel();
+            }
             if (_activation_phase == ActivationPhase::WaitingForBinding ||
                     _activation_phase == ActivationPhase::BoundPendingSuccess) {
                 setState(State::ActivationRequired);
@@ -1087,7 +1274,7 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
                    protocol) {
             esp_err_t abort_ret = ESP_ERR_INVALID_STATE;
             if (_audio_tx_mutex &&
-                    xSemaphoreTake(_audio_tx_mutex, portMAX_DELAY) == pdTRUE) {
+                    xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
                 abort_ret = protocol->sendAbortSpeaking(
                     XiaozhiClient::AbortReason::WakeWordDetected
                 );
@@ -1098,7 +1285,8 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
                     "Failed to abort speaking after wake word: 0x%x",
                     static_cast<unsigned int>(abort_ret)
                 );
-                if (_audio_processor && _audio_processor->isReady()) {
+                if (_audio_processor && _audio_processor->isReady() &&
+                        _state.load() == State::Speaking) {
                     _audio_processor->enableWakeWord(true);
                 }
             } else {
@@ -1108,7 +1296,9 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
             setAudioModes(false, false);
         } else {
             ESP_UTILS_LOGD("Wake word ignored in the current conversation state");
-            if (_audio_processor && _audio_processor->isReady()) {
+            // Only re-arm WakeNet in states where wake-word detection is expected.
+            if ((state == State::Ready || state == State::Speaking) &&
+                    _audio_processor && _audio_processor->isReady()) {
                 _audio_processor->enableWakeWord(true);
             }
         }
@@ -1140,7 +1330,9 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
     }
     case ControlEventType::TransportConnected:
         _transport_connected = true;
-        setWifiLowLatency(true);
+        if (_visible.load()) {
+            setWifiLowLatency(true);
+        }
         _server_goodbye_generation.store(0);
         if (_chat_started.load() &&
                 (_state.load() == State::Connecting ||
@@ -1204,15 +1396,40 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
         break;
     case ControlEventType::ChannelClosed:
         if (_channel_state.load() == ChannelState::Closing) {
+            if (_tts_stop_pending.load() && _state.load() == State::Speaking) {
+                // Keep draining buffered final TTS audio; handlePlaybackDrained()
+                // will complete the transition once the speaker queue empties.
+                break;
+            }
             resetChannelState();
             if (_network_ready.load() && _transport_connected && _visible.load()) {
                 setState(State::Ready);
                 enterReadyAudioMode();
+            } else if (_state.load() == State::Speaking ||
+                       _state.load() == State::Listening ||
+                       _state.load() == State::Processing) {
+                if (_network_ready.load()) {
+                    destroyChat();
+                    setState(State::Connecting);
+                    schedulePrepare(0);
+                } else {
+                    setState(State::NetworkRequired);
+                }
             }
         }
         break;
     case ControlEventType::ServerGoodbye:
         _server_goodbye_generation.store(event.chat_generation);
+        if (_tts_stop_pending.load() && _state.load() == State::Speaking) {
+            // Allow queued TTS audio to finish draining before closing the session.
+            _uplink_ready.store(false);
+            _channel_state.store(ChannelState::Closing);
+            _server_goodbye_pending = true;
+            ESP_UTILS_LOGI(
+                "Server goodbye received during TTS drain; closing after playback finishes"
+            );
+            break;
+        }
         closeChannel(false);
         if (_network_ready.load() && _transport_connected) {
             ESP_UTILS_LOGI(
@@ -1220,6 +1437,15 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
             );
             setState(State::Ready);
             enterReadyAudioMode();
+        } else if (_network_ready.load() &&
+                   (_state.load() == State::Speaking ||
+                    _state.load() == State::Listening ||
+                    _state.load() == State::Processing)) {
+            destroyChat();
+            setState(State::Connecting);
+            schedulePrepare(0);
+        } else if (!_network_ready.load()) {
+            setState(State::NetworkRequired);
         }
         break;
     case ControlEventType::ChatText:
@@ -1311,8 +1537,10 @@ void XiaozhiApp::handleControlEvent(const ControlEvent &event)
         if (_network_ready.load()) {
             setError(event.error, event.detail);
             bool recovered = false;
-            if (_visible.load() && _transport_connected &&
-                    _chat_started.load() && ensureAudioReady()) {
+            if (!_transport_connected) {
+                destroyChat();
+            } else if (_visible.load() && _chat_started.load() &&
+                       ensureAudioReady()) {
                 setState(State::Ready);
                 recovered = enterReadyAudioMode();
             }
@@ -1333,6 +1561,10 @@ void XiaozhiApp::handleAppVisible()
     _visible.store(true);
     if (_activation_client) {
         _activation_client->resetCancel();
+    }
+    if (_network_ready.load() && isNetworkReady() &&
+            _chat_started.load() && _transport_connected) {
+        setWifiLowLatency(true);
     }
     if (!_network_ready.load() || !isNetworkReady()) {
         setState(State::NetworkRequired);
@@ -1366,6 +1598,7 @@ void XiaozhiApp::handleAppVisible()
 void XiaozhiApp::handleAppHidden(bool release_audio)
 {
     _visible.store(false);
+    setWifiLowLatency(false);
     stopActivationPrompt();
     setAudioModes(false, false);
     if (release_audio) {
@@ -1425,30 +1658,33 @@ bool XiaozhiApp::prepareChat()
         return false;
     }
 
-    setState(State::Preparing);
+    _activation_client->resetCancel();
     const bool was_waiting =
         _activation_phase == ActivationPhase::WaitingForBinding ||
         _activation_phase == ActivationPhase::BoundPendingSuccess;
-#if CONFIG_XIAOZHI_APP_TRANSPORT_AUTO || CONFIG_XIAOZHI_APP_TRANSPORT_MQTT
-    // esp_xiaozhi sends an empty Client-Id when board/uuid is missing, so a
-    // bound board with erased NVS would get MQTT credentials it cannot use.
+    if (!was_waiting) {
+        setState(State::Preparing);
+    }
+
+    // Ensure board/uuid exists for both MQTT and WebSocket transports.
     const esp_err_t identity_ret = _activation_client->ensureIdentity();
     if (identity_ret != ESP_OK) {
         setError(identity_ret, "Create Xiaozhi device identity");
         schedulePrepare(RETRY_INTERVAL_MS);
         return false;
     }
-#endif
-    ScopedXiaozhiInfo service;
-    esp_err_t ret = esp_xiaozhi_chat_get_info(&service.value);
+
+    XiaozhiActivationClient::Info service = {};
+    esp_err_t ret = _activation_client->fetchInfo(service);
     if (!canPrepare()) {
         return false;
     }
     if (ret != ESP_OK) {
         if (was_waiting) {
             ESP_UTILS_LOGW(
-                "Activation status check failed: %s",
-                esp_err_to_name(ret)
+                "Activation status check failed: %s (HTTP %d)",
+                esp_err_to_name(ret),
+                service.http_status
             );
             setState(State::ActivationRequired);
         } else {
@@ -1458,31 +1694,20 @@ bool XiaozhiApp::prepareChat()
         return false;
     }
 
-    if (service.value.has_activation_code ||
-            service.value.has_activation_challenge) {
-        copyActivation(
-            service.value.activation_code,
-            service.value.activation_message
-        );
+    if (service.state == XiaozhiActivationClient::BindingState::ActivationRequired) {
+        copyActivation(service.code.c_str(), service.message.c_str());
         _activation_phase = ActivationPhase::WaitingForBinding;
         setState(State::ActivationRequired);
         announceActivation(false);
 
-        const uint32_t delay_ms =
-            activationRetryDelay(service.value.activation_timeout_ms);
-        if (!service.value.has_activation_challenge ||
-                !service.value.activation_challenge ||
-                service.value.activation_challenge[0] == 0) {
+        const uint32_t delay_ms = activationRetryDelay(service.timeout_ms);
+        if (service.challenge.empty()) {
             schedulePrepare(delay_ms);
             return false;
         }
 
-        XiaozhiActivationClient::Info activation = {};
-        activation.state =
-            XiaozhiActivationClient::BindingState::ActivationRequired;
-        activation.challenge = service.value.activation_challenge;
         int http_status = 0;
-        ret = _activation_client->activate(activation, http_status);
+        ret = _activation_client->activate(service, http_status);
         if (!canPrepare()) {
             return false;
         }
@@ -1513,12 +1738,12 @@ bool XiaozhiApp::prepareChat()
     bool use_mqtt = false;
     bool use_websocket = false;
 #if CONFIG_XIAOZHI_APP_TRANSPORT_MQTT
-    use_mqtt = service.value.has_mqtt_config;
+    use_mqtt = service.has_mqtt_config;
 #elif CONFIG_XIAOZHI_APP_TRANSPORT_AUTO
-    use_mqtt = service.value.has_mqtt_config;
-    use_websocket = service.value.has_websocket_config;
+    use_mqtt = service.has_mqtt_config;
+    use_websocket = service.has_websocket_config;
 #else
-    use_websocket = service.value.has_websocket_config;
+    use_websocket = service.has_websocket_config;
 #endif
     if (!use_mqtt && !use_websocket) {
 #if CONFIG_XIAOZHI_APP_TRANSPORT_MQTT
@@ -1678,7 +1903,6 @@ bool XiaozhiApp::prepareChat()
         event.type = ControlEventType::ChatError;
         event.error = error;
         event.chat_generation = client_generation;
-        event.turn_generation = _turn_generation.load();
         copyString(event.detail, sizeof(event.detail), source.c_str());
         (void)postControlEvent(event);
     };
@@ -1732,16 +1956,15 @@ void XiaozhiApp::destroyChat()
 
     XiaozhiClient *protocol = nullptr;
     if (_audio_tx_mutex &&
-            xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(4000)) == pdTRUE) {
         protocol = _protocol.exchange(nullptr);
         if (protocol) {
             (void)protocol->stop();
         }
         xSemaphoreGive(_audio_tx_mutex);
     } else {
-        // encodeAudio() may be blocked inside protocol->sendAudio(); stop the
-        // transport first to unblock it, then synchronize on _audio_tx_mutex
-        // before deleting protocol.
+        // encodeAudio() may still be unwinding protocol->sendAudio(); stop()
+        // waits for all in-flight TX and callback guards before freeing chat.
         protocol = _protocol.exchange(nullptr);
         if (protocol) {
             (void)protocol->stop();
@@ -1763,12 +1986,14 @@ void XiaozhiApp::destroyChat()
 
 bool XiaozhiApp::ensureAudioReady()
 {
-    const bool input_resamplers_ready = _input_resamplers[0] != nullptr;
+    const bool needs_input_resampler = DEVICE_AUDIO_SAMPLE_RATE != CHAT_SAMPLE_RATE;
+    const bool input_resamplers_ready =
+        !needs_input_resampler || _input_resamplers[0] != nullptr;
     if (_audio_tasks_running.load() && _input_task_running.load() &&
             _encoder_task_running.load() && _playback_task_running.load() &&
             _audio_processor && _audio_processor->isReady() &&
             _opus_encoder && _opus_decoder && input_resamplers_ready &&
-            _input_resampler_max_samples > 0) {
+            (!needs_input_resampler || _input_resampler_max_samples > 0)) {
         return true;
     }
     stopActivationPrompt();
@@ -1779,60 +2004,71 @@ bool XiaozhiApp::ensureAudioReady()
         setError(ret, "Configure audio codec");
         return false;
     }
+    _codec_owned.store(true);
     if (!_audio_processor || !_audio_processor->initialize()) {
         setError(ESP_FAIL, "Initialize Xiaozhi audio processor");
+        shutdownAudio();
         return false;
     }
 
-    esp_ae_rate_cvt_cfg_t input_resampler_config = {};
-    input_resampler_config.src_rate = DEVICE_AUDIO_SAMPLE_RATE;
-    input_resampler_config.dest_rate = CHAT_SAMPLE_RATE;
-    input_resampler_config.channel = ESP_AUDIO_MONO;
-    input_resampler_config.bits_per_sample = ESP_AUDIO_BIT16;
-    input_resampler_config.complexity = 2;
-    input_resampler_config.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
-    int input_resampler_ret = ESP_AE_ERR_OK;
-    uint32_t max_samples = 0;
-    bool input_resamplers_valid = true;
-    for (size_t channel = 0; channel < AFE_INPUT_CHANNELS; ++channel) {
-        input_resampler_ret = esp_ae_rate_cvt_open(
-            &input_resampler_config, &_input_resamplers[channel]
-        );
-        uint32_t channel_max_samples = 0;
-        if (input_resampler_ret != ESP_AE_ERR_OK ||
-                !_input_resamplers[channel] ||
-                esp_ae_rate_cvt_get_max_out_sample_num(
-                    _input_resamplers[channel],
-                    INPUT_READ_FRAMES,
-                    &channel_max_samples
-                ) != ESP_AE_ERR_OK ||
-                channel_max_samples == 0 ||
-                (max_samples != 0 && channel_max_samples != max_samples)) {
-            input_resamplers_valid = false;
-            break;
+    if (needs_input_resampler) {
+        esp_ae_rate_cvt_cfg_t input_resampler_config = {};
+        input_resampler_config.src_rate = DEVICE_AUDIO_SAMPLE_RATE;
+        input_resampler_config.dest_rate = CHAT_SAMPLE_RATE;
+        input_resampler_config.channel = ESP_AUDIO_MONO;
+        input_resampler_config.bits_per_sample = ESP_AUDIO_BIT16;
+        input_resampler_config.complexity = 2;
+        input_resampler_config.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
+        int input_resampler_ret = ESP_AE_ERR_OK;
+        uint32_t max_samples = 0;
+        bool input_resamplers_valid = true;
+        for (size_t channel = 0; channel < AFE_INPUT_CHANNELS; ++channel) {
+            input_resampler_ret = esp_ae_rate_cvt_open(
+                &input_resampler_config, &_input_resamplers[channel]
+            );
+            uint32_t channel_max_samples = 0;
+            if (input_resampler_ret != ESP_AE_ERR_OK ||
+                    !_input_resamplers[channel] ||
+                    esp_ae_rate_cvt_get_max_out_sample_num(
+                        _input_resamplers[channel],
+                        INPUT_READ_FRAMES,
+                        &channel_max_samples
+                    ) != ESP_AE_ERR_OK ||
+                    channel_max_samples == 0 ||
+                    (max_samples != 0 && channel_max_samples != max_samples)) {
+                input_resamplers_valid = false;
+                break;
+            }
+            max_samples = channel_max_samples;
         }
-        max_samples = channel_max_samples;
-    }
-    _input_resampler_max_samples = max_samples;
-    if (!input_resamplers_valid ||
-            input_resampler_ret != ESP_AE_ERR_OK ||
-            !_input_resamplers[AFE_INPUT_CHANNELS - 1] ||
-            _input_resampler_max_samples == 0) {
-        ESP_UTILS_LOGE(
-            "Open Xiaozhi input resampler failed: %d",
-            static_cast<int>(input_resampler_ret)
-        );
-        setError(ESP_FAIL, "Open Xiaozhi input resampler");
-        shutdownAudio();
-        return false;
+        _input_resampler_max_samples = max_samples;
+        if (!input_resamplers_valid ||
+                input_resampler_ret != ESP_AE_ERR_OK ||
+                !_input_resamplers[AFE_INPUT_CHANNELS - 1] ||
+                _input_resampler_max_samples == 0) {
+            ESP_UTILS_LOGE(
+                "Open Xiaozhi input resampler failed: %d",
+                static_cast<int>(input_resampler_ret)
+            );
+            setError(ESP_FAIL, "Open Xiaozhi input resampler");
+            shutdownAudio();
+            return false;
+        }
+    } else {
+        _input_resampler_max_samples = INPUT_READ_FRAMES;
     }
     _audio_processor->setWakeWordCallback([this](const std::string &word) {
         ControlEvent event = {};
         event.type = ControlEventType::WakeWord;
+        event.chat_generation = _chat_generation.load();
+        event.turn_generation = _turn_generation.load();
         copyString(event.text, sizeof(event.text), word.c_str());
         if (!postControlEvent(event)) {
             ESP_UTILS_LOGW("Dropped Xiaozhi wake-word control event");
-            if (_audio_processor && _audio_processor->isReady()) {
+            const State state = _state.load();
+            if (_visible.load() &&
+                    (state == State::Ready || state == State::Speaking) &&
+                    _audio_processor && _audio_processor->isReady()) {
                 _audio_processor->enableWakeWord(true);
             }
         }
@@ -2046,7 +2282,9 @@ void XiaozhiApp::shutdownAudio()
     if (_pcm_queue) {
         xQueueReset(_pcm_queue);
     }
-    (void)board_codec_dev_stop();
+    if (_codec_owned.exchange(false)) {
+        (void)board_codec_dev_stop();
+    }
 }
 
 bool XiaozhiApp::setAudioModes(bool wake_word, bool voice)
@@ -2058,8 +2296,23 @@ bool XiaozhiApp::setAudioModes(bool wake_word, bool voice)
     _voice_enabled.store(false);
     bool success = !wake_word && !voice;
     if (_audio_processor && _audio_processor->isReady()) {
-        bool voice_ok = _audio_processor->enableVoiceProcessing(voice);
-        bool wake_word_ok = _audio_processor->enableWakeWord(wake_word);
+        // Disable outgoing modes before enabling incoming modes so stale TTS
+        // or wake-word PCM is flushed before a new listening turn begins.
+        bool wake_word_ok = true;
+        bool voice_ok = true;
+        if (!wake_word) {
+            wake_word_ok = _audio_processor->enableWakeWord(false);
+        }
+        if (!voice) {
+            voice_ok = _audio_processor->enableVoiceProcessing(false);
+        }
+        if (voice) {
+            _audio_processor->resetInputBuffer();
+            voice_ok = _audio_processor->enableVoiceProcessing(true);
+        }
+        if (wake_word) {
+            wake_word_ok = _audio_processor->enableWakeWord(true);
+        }
         // Only TtsStart raises the threshold, after this call, for the playback it starts.
         (void)_audio_processor->setWakeWordStrict(false);
         success = voice_ok && wake_word_ok;
@@ -2350,8 +2603,8 @@ esp_err_t XiaozhiApp::startAutoStopTurn(const char *wake_word)
     }
 
     if (!_audio_tx_mutex ||
-            xSemaphoreTake(_audio_tx_mutex, portMAX_DELAY) != pdTRUE) {
-        return ESP_ERR_INVALID_STATE;
+            xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
 
     XiaozhiClient *protocol = _protocol.load();
@@ -2441,13 +2694,13 @@ bool XiaozhiApp::startListening(ListenMode mode, const char *wake_word)
     } else {
         ret = openAudioChannel();
         if (ret == ESP_OK && _audio_tx_mutex &&
-                xSemaphoreTake(_audio_tx_mutex, portMAX_DELAY) == pdTRUE) {
+                xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
             ret = protocol->sendStartListening(
                 XiaozhiClient::ListeningMode::ManualStop
             );
             xSemaphoreGive(_audio_tx_mutex);
         } else if (ret == ESP_OK) {
-            ret = ESP_ERR_INVALID_STATE;
+            ret = ESP_ERR_TIMEOUT;
         }
     }
     if (ret != ESP_OK) {
@@ -2514,8 +2767,8 @@ esp_err_t XiaozhiApp::stopUplink(bool notify_server)
 {
     setAudioModes(false, false);
     if (!_audio_tx_mutex ||
-            xSemaphoreTake(_audio_tx_mutex, portMAX_DELAY) != pdTRUE) {
-        return ESP_ERR_INVALID_STATE;
+            xSemaphoreTake(_audio_tx_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
     esp_err_t ret = ESP_OK;
     if (notify_server) {
@@ -2573,6 +2826,7 @@ void XiaozhiApp::resetChannelState()
     _accept_playback.store(false);
     _awaiting_response = false;
     _tts_active = false;
+    _server_goodbye_pending = false;
     _tts_stop_pending.store(false);
     _drain_event_posted.store(false);
     _restart_transport_after_playback.store(false);
@@ -2606,6 +2860,7 @@ void XiaozhiApp::handlePlaybackDrained()
         static_cast<unsigned long>(_playback_gaps.load())
     );
     if (_restart_transport_after_playback.exchange(false)) {
+        _server_goodbye_pending = false;
         ESP_UTILS_LOGI(
             "Final playback drained; restarting Xiaozhi transport now"
         );
@@ -2614,6 +2869,24 @@ void XiaozhiApp::handlePlaybackDrained()
             setState(State::Connecting);
             schedulePrepare(0);
         } else {
+            setState(State::NetworkRequired);
+        }
+        return;
+    }
+    if (_server_goodbye_pending) {
+        _server_goodbye_pending = false;
+        closeChannel(false);
+        if (_network_ready.load() && _transport_connected && _visible.load()) {
+            ESP_UTILS_LOGI(
+                "Final playback drained after server goodbye; wake-word standby restored"
+            );
+            setState(State::Ready);
+            enterReadyAudioMode();
+        } else if (_network_ready.load() && !_transport_connected) {
+            destroyChat();
+            setState(State::Connecting);
+            schedulePrepare(0);
+        } else if (!_network_ready.load()) {
             setState(State::NetworkRequired);
         }
         return;
@@ -2772,17 +3045,20 @@ void XiaozhiApp::inputAudio()
         ESP_UTILS_LOGW("Board dual-microphone layout unavailable; falling back to slots 0, 1, 2");
     }
     const size_t mic_slot = afe_input_slots[0];
+    const bool use_input_resampler = _input_resamplers[0] != nullptr;
     const size_t input_bytes =
         INPUT_READ_FRAMES * DEVICE_INPUT_CHANNELS * sizeof(int16_t);
     auto *device_interleaved = static_cast<int16_t *>(malloc(input_bytes));
-    auto *device_planar = static_cast<int16_t *>(
-        malloc(INPUT_READ_FRAMES * AFE_INPUT_CHANNELS * sizeof(int16_t))
-    );
-    auto *chat_planar = static_cast<int16_t *>(
-        malloc(
-            _input_resampler_max_samples * AFE_INPUT_CHANNELS * sizeof(int16_t)
-        )
-    );
+    auto *device_planar = use_input_resampler ?
+        static_cast<int16_t *>(
+            malloc(INPUT_READ_FRAMES * AFE_INPUT_CHANNELS * sizeof(int16_t))
+        ) : nullptr;
+    auto *chat_planar = use_input_resampler ?
+        static_cast<int16_t *>(
+            malloc(
+                _input_resampler_max_samples * AFE_INPUT_CHANNELS * sizeof(int16_t)
+            )
+        ) : nullptr;
     auto *afe_interleaved = static_cast<int16_t *>(
         malloc(
             _input_resampler_max_samples * AFE_INPUT_CHANNELS * sizeof(int16_t)
@@ -2792,9 +3068,8 @@ void XiaozhiApp::inputAudio()
     uint32_t resample_failures = 0;
     uint32_t slot_peaks[DEVICE_INPUT_CHANNELS] = {};
     TickType_t last_peak_log_tick = xTaskGetTickCount();
-    const bool input_resamplers_ready = _input_resamplers[0] != nullptr;
-    if (!device_interleaved || !device_planar || !chat_planar || !afe_interleaved ||
-            !input_resamplers_ready) {
+    if (!device_interleaved || !afe_interleaved ||
+            (use_input_resampler && (!device_planar || !chat_planar))) {
         free(device_interleaved);
         free(device_planar);
         free(chat_planar);
@@ -2811,9 +3086,11 @@ void XiaozhiApp::inputAudio()
         return;
     }
     while (_audio_tasks_running.load()) {
-        if (_input_resampler_reset_requested.exchange(false)) {
+        if (_input_resampler_reset_requested.exchange(false) && use_input_resampler) {
             for (auto input_resampler : _input_resamplers) {
-                (void)esp_ae_rate_cvt_reset(input_resampler);
+                if (input_resampler) {
+                    (void)esp_ae_rate_cvt_reset(input_resampler);
+                }
             }
         }
         if (!_capture_enabled.load()) {
@@ -2843,9 +3120,16 @@ void XiaozhiApp::inputAudio()
                         slot_peaks[ch] = ch_mag;
                     }
                 }
-                for (size_t channel = 0; channel < AFE_INPUT_CHANNELS; ++channel) {
-                    device_planar[channel * INPUT_READ_FRAMES + frame] =
-                        slots[afe_input_slots[channel]];
+                if (use_input_resampler) {
+                    for (size_t channel = 0; channel < AFE_INPUT_CHANNELS; ++channel) {
+                        device_planar[channel * INPUT_READ_FRAMES + frame] =
+                            slots[afe_input_slots[channel]];
+                    }
+                } else {
+                    for (size_t channel = 0; channel < AFE_INPUT_CHANNELS; ++channel) {
+                        afe_interleaved[frame * AFE_INPUT_CHANNELS + channel] =
+                            slots[afe_input_slots[channel]];
+                    }
                 }
                 // Level statistics track the primary microphone slot.
                 int32_t value = slots[mic_slot];
@@ -2875,6 +3159,13 @@ void XiaozhiApp::inputAudio()
                 input_frames ?
                     static_cast<uint32_t>(absolute_sum / input_frames) : 0
             );
+
+            if (!use_input_resampler) {
+                if (input_frames > 0) {
+                    _audio_processor->feed(afe_interleaved, input_frames);
+                }
+                continue;
+            }
 
             int resample_ret = ESP_AE_ERR_OK;
             uint32_t output_samples = 0;
@@ -3100,16 +3391,19 @@ void XiaozhiApp::playAudio()
             _audio_tasks_running.load()) {
         if (!_playback_queue ||
                 xQueuePeek(_playback_queue, &packet, pdMS_TO_TICKS(50)) != pdTRUE) {
+            buffering_since_us = 0;
             checkPlaybackDrained();
             continue;
         }
         peek_us = esp_timer_get_time();
         if (_state.load() != State::Speaking) {
+            buffering_since_us = 0;
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
         if (!gap_tracking || packet.turn_generation != gap_turn) {
             buffering = true;
+            buffering_since_us = 0;
         }
         if (buffering) {
             if (buffering_since_us == 0) {
@@ -3368,7 +3662,6 @@ void XiaozhiApp::ipEventHandler(
 )
 {
     (void)event_base;
-    (void)event_data;
     if (event_id == IP_EVENT_STA_GOT_IP) {
 #if XIAOZHI_THEME_ENABLED
         // A theme package queued by the server is downloaded as soon as the network is up.
@@ -3380,9 +3673,31 @@ void XiaozhiApp::ipEventHandler(
         return;
     }
     ScopedOptionalCounter async_user(&instance->_async_post_users);
-    if (!instance->_shutdown.load()) {
-        instance->updateNetworkState();
+    if (instance->_shutdown.load()) {
+        return;
     }
+
+    bool ip_changed = false;
+    bool ready = false;
+    if (event_id == IP_EVENT_STA_GOT_IP && event_data != nullptr) {
+        const auto *got_ip = static_cast<const ip_event_got_ip_t *>(event_data);
+        ip_changed = got_ip->ip_changed;
+        ready = (got_ip->ip_info.ip.addr != 0 && board_wifi_service_is_enabled()) ||
+                instance->isNetworkReady();
+    } else if (event_id == IP_EVENT_STA_LOST_IP) {
+        ready = netifHasIpv4("ETH_DEF");
+    } else if (event_id == IP_EVENT_ETH_GOT_IP && event_data != nullptr) {
+        const auto *got_ip = static_cast<const ip_event_got_ip_t *>(event_data);
+        ip_changed = got_ip->ip_changed;
+        ready = (got_ip->ip_info.ip.addr != 0) || instance->isNetworkReady();
+    } else if (event_id == IP_EVENT_ETH_LOST_IP) {
+        ready = board_wifi_service_is_connected();
+    } else {
+        // Ignore IPv6/AP/other non-IPv4 station events so link-local IPv6 cannot
+        // falsely cancel activation before board_wifi marks IPv4 connected.
+        return;
+    }
+    instance->postNetworkChanged(ready, ip_changed);
 }
 
 void XiaozhiApp::uiTimerCallback(lv_timer_t *timer)
@@ -3411,7 +3726,10 @@ void XiaozhiApp::bootButtonClickCallback(void *arg)
         return;
     }
     ScopedOptionalCounter async_user(&instance->_async_post_users);
-    if (instance->_shutdown.load()) {
+    if (instance->_shutdown.load() ||
+            !instance->_visible.load() ||
+            instance->_state.load() != State::Speaking ||
+            instance->_channel_state.load() != ChannelState::Open) {
         return;
     }
     ControlEvent event = {};

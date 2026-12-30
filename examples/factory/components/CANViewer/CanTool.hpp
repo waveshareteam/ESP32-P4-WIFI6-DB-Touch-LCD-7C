@@ -92,7 +92,10 @@ private:
     bool _narrow_layout = false;
     bool _landscape = false;
     int _root_pad = 0;
+    int _root_bottom_pad = 0;
     int _keyboard_h = 0;
+    lv_point_t _ta_press_point = {};
+    bool _ta_press_valid = false;
     bool _layout_update_pending = false;
     bool _frames_frozen = false;
     bool _advanced_filter_enabled = false;

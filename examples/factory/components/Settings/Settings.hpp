@@ -78,6 +78,7 @@ namespace esp_brookesia::apps
         lv_style_t style_list_btn_pressed;
         ActivePage active_page;
         bool _is_running = false;
+        bool is_paused;
     };
 
 } // namespace esp_brookesia::apps

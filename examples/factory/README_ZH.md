@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  Waveshare ESP32-P4-WIFI6-DB-Touch-LCD-7C</b> 的出厂固件，基于 ESP-Brookesia 手机风格桌面，集成多媒体、摄像头、RS485/RS232、CAN 和小智 AI 语音助手等应用。
+  Waveshare ESP32-P4-WIFI6-DB-Touch-LCD-7C</b> 的出厂固件，基于 ESP-Brookesia 手机风格桌面，集成多媒体、可选摄像头、RS485/RS232、CAN 和小智 AI 语音助手等应用。
 </p>
 
 ---
@@ -21,7 +21,7 @@
   <tr><td>主控</td><td>ESP32-P4NRW32X</td><td>双核 RISC-V 400 MHz，内置 32 MiB PSRAM，外置 32 MiB Flash</td></tr>
   <tr><td>显示</td><td>EK79007</td><td>7 英寸 1024 x 600 MIPI-DSI 屏</td></tr>
   <tr><td>触摸</td><td>GT911</td><td>电容触摸</td></tr>
-  <tr><td>摄像头</td><td>OV5647</td><td>500 万像素 MIPI-CSI 传感器</td></tr>
+  <tr><td>摄像头</td><td>OV5647（选配）</td><td>500 万像素 MIPI-CSI 传感器</td></tr>
   <tr><td>音频</td><td>ES8389</td><td>低功耗音频编解码器，两路差分麦克风</td></tr>
   <tr><td>无线</td><td>ESP32-C5-MINI-1</td><td>双频 Wi-Fi 6、Bluetooth LE 协处理器，经 SDIO 连接</td></tr>
   <tr><td>存储</td><td>Micro SD 卡槽</td><td>4-bit SDMMC，挂载于 <code>/sdcard</code></td></tr>
@@ -40,7 +40,21 @@
 ```sh
 python -m pip install --upgrade esp-bmgr-assist
 idf.py set-target esp32p4
+```
+
+根据硬件选择一条命令。切换版本时重新执行对应的命令即可，无需在 `menuconfig` 中设置摄像头。
+
+```sh
+# 带摄像头
 idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c
+
+# 不带摄像头
+idf.py bmgr -b esp32_p4_wifi6_db_touch_lcd_7c -a components/board_overlays/no_camera
+```
+
+两个版本都使用 ES8389 回采配置并支持本地视频播放。无摄像头版通过 [no_camera](components/board_overlays/no_camera/board_amend.yaml) 跳过摄像头设备生成，同时关闭 Camera 应用和小智拍照工具。
+
+```sh
 idf.py build
 idf.py -p PORT flash monitor
 ```
@@ -91,7 +105,7 @@ idf.py -p PORT flash monitor
   <tr><td>Calculator</td><td>适合触摸操作的 Brookesia 计算器</td><td><code>components/brookesia_app_calculator/</code></td></tr>
   <tr><td>SpecAnalyzer</td><td>板载麦克风的 FFT 频谱</td><td><code>components/SpecAnalyzer/</code></td></tr>
   <tr><td>MusicPlayer</td><td>播放 <code>/spiffs/music</code> 中的本地 MP3，并显示频谱</td><td><code>components/MusicPlayer/</code></td></tr>
-  <tr><td>Camera</td><td>OV5647 MIPI CSI 预览，由 PPA 缩放铺满横屏</td><td><code>components/Camera/</code></td></tr>
+  <tr><td>Camera（选配）</td><td>OV5647 MIPI CSI 预览，由 PPA 缩放铺满横屏</td><td><code>components/Camera/</code></td></tr>
   <tr><td>VideoPlayer</td><td>全屏播放 SD 卡中的 AVI/MJPEG，音频可用时同步播放声音</td><td><code>components/VideoPlayer/</code></td></tr>
   <tr><td>UART</td><td>RS485/RS232 串口终端，可选波特率、帧格式与 HEX 收发</td><td><code>components/UartViewer/</code></td></tr>
   <tr><td>CAN</td><td>TWAI 终端，125 kbit/s 到 1 Mbit/s，显示总线状态</td><td><code>components/CANViewer/</code></td></tr>
@@ -109,7 +123,11 @@ idf.py -p PORT flash monitor
 4. 将 MJPEG 编码的 `.avi` 视频放到 SD 卡的 `avi/` 目录，插卡后在 **VideoPlayer** 中播放。
 5. 用 **UART** 和 **CAN** 应用连接外部 RS485/RS232 或 CAN 设备进行收发测试，参数在应用内设置。
 
+Wi-Fi 最多保存 8 个网络。列表已满时，添加新网络会先移除一条旧记录。断线或切换失败后，如果 Wi-Fi 仍开启、有已保存的网络且连接处于空闲状态，系统会在 30 秒后重新选择网络。
+
 ## 🎙️ 语音交互
+
+小智使用 ES8389 的 DAC 回采作为 AEC 参考信号。[音频配置](components/board_overlays/esp32_p4_wifi6_db_touch_lcd_7c/audio_aec.yaml)将 I2S1 的四个 TDM 槽位标为 `FL,RE,FR,NA`。采集期间，串口日志 `TDM slot peaks` 应显示 `map: 0,2,1`，对应两路麦克风和一路回采。对比播放和静音时槽位 `[1]` 的峰值，检查回采是否随播放信号变化。
 
 AIChats 激活后进入待机，说出唤醒词 **“你好小智”** 或点击屏幕上的表情即可开始对话。
 
@@ -123,7 +141,7 @@ AIChats 激活后进入待机，说出唤醒词 **“你好小智”** 或点击
 </table>
 
 > [!NOTE]
-> 当前固件尚未注册 MCP 工具，小智暂不能通过语音控制音量、亮度、摄像头等设备功能。
+> 仅在启用摄像头时，小智才会注册拍照识图工具 `self.camera.explain_image`。
 
 ### 切换唤醒词
 

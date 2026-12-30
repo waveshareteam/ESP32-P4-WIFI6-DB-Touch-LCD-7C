@@ -15,6 +15,22 @@
 
 static const char *TAG = "board_audio";
 static bool _is_player_init = false;
+static bool s_player_fs_valid = false;
+static uint32_t s_player_rate = CODEC_DEFAULT_SAMPLE_RATE;
+static uint32_t s_player_bits = CODEC_DEFAULT_BIT_WIDTH;
+static i2s_slot_mode_t s_player_ch = CODEC_DEFAULT_CHANNEL;
+
+static esp_err_t board_player_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode_t ch)
+{
+    esp_err_t ret = board_codec_set_fs(rate, bits_cfg, ch);
+    if (ret == ESP_OK) {
+        s_player_rate = rate;
+        s_player_bits = bits_cfg;
+        s_player_ch = ch;
+        s_player_fs_valid = true;
+    }
+    return ret;
+}
 
 static portMUX_TYPE audio_cb_lock = portMUX_INITIALIZER_UNLOCKED;
 static audio_player_cb_t audio_idle_callback = NULL;
@@ -68,7 +84,7 @@ esp_err_t board_player_init(void)
     audio_player_config_t config = {
         .mute_fn = board_audio_player_mute,
         .write_fn = board_i2s_write,
-        .clk_set_fn = board_codec_set_fs,
+        .clk_set_fn = board_player_set_fs,
         .priority = 5
     };
     ESP_RETURN_ON_ERROR(audio_player_new(config), TAG, "audio_player_init failed");
@@ -93,10 +109,19 @@ esp_err_t board_player_del(void)
     esp_err_t ret = audio_player_delete();
     ESP_RETURN_ON_ERROR(ret, TAG, "Delete audio player failed");
     _is_player_init = false;
+    s_player_fs_valid = false;
     audio_file_path[0] = '\0';
     ESP_RETURN_ON_ERROR(board_codec_output_stop(), TAG, "Stop playback codec failed");
 
     return ESP_OK;
+}
+
+esp_err_t board_player_resume_codec(void)
+{
+    if (s_player_fs_valid) {
+        return board_codec_set_fs(s_player_rate, s_player_bits, s_player_ch);
+    }
+    return board_codec_dev_resume();
 }
 
 esp_err_t board_file_instance_init(const char *path, file_iterator_instance_t **ret_instance)

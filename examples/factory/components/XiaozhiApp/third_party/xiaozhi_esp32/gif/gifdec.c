@@ -62,11 +62,18 @@ gd_open_gif_file(const char * fname)
 gd_GIF *
 gd_open_gif_data(const void * data)
 {
+    return gd_open_gif_data_len(data, 0);
+}
+
+gd_GIF *
+gd_open_gif_data_len(const void * data, size_t data_size)
+{
     gd_GIF gif_base;
     memset(&gif_base, 0, sizeof(gif_base));
 
     bool res = f_gif_open(&gif_base, data, false);
     if(!res) return NULL;
+    gif_base.data_size = (uint32_t)data_size;
 
     return gif_open(&gif_base);
 }
@@ -171,12 +178,13 @@ ok:
 static void
 discard_sub_blocks(gd_GIF * gif)
 {
-    uint8_t size;
+    uint8_t size = 0;
 
     do {
         f_gif_read(gif, &size, 1);
+        if(gif->read_error) break;
         f_gif_seek(gif, size, LV_FS_SEEK_CUR);
-    } while(size);
+    } while(size && !gif->read_error);
 }
 
 static void
@@ -557,14 +565,24 @@ read_image_data(gd_GIF * gif, int interlace)
     size_t start, end;
 
     f_gif_read(gif, &byte, 1);
+    if(gif->read_error) return -1;
     key_size = (int) byte;
+    if(key_size < 2 || key_size > 11) {
+        ESP_LOGW(TAG, "Invalid LZW minimum code size: %d", key_size);
+        return -1;
+    }
     start = f_gif_seek(gif, 0, LV_FS_SEEK_CUR);
     discard_sub_blocks(gif);
+    if(gif->read_error) return -1;
     end = f_gif_seek(gif, 0, LV_FS_SEEK_CUR);
     f_gif_seek(gif, start, LV_FS_SEEK_SET);
     clear = 1 << key_size;
     stop = clear + 1;
     table = new_table(key_size);
+    if(!table) {
+        ESP_LOGW(TAG, "Out of memory allocating LZW table");
+        return -1;
+    }
     key_size++;
     init_key_size = key_size;
     sub_len = shift = 0;
@@ -572,7 +590,7 @@ read_image_data(gd_GIF * gif, int interlace)
     frm_off = 0;
     ret = 0;
     frm_size = gif->fw * gif->fh;
-    while(frm_off < frm_size) {
+    while(frm_off < frm_size && !gif->read_error) {
         if(key == clear) {
             key_size = init_key_size;
             table->nentries = (1 << (key_size - 1)) + 2;
@@ -590,9 +608,18 @@ read_image_data(gd_GIF * gif, int interlace)
             }
         }
         key = get_key(gif, key_size, &sub_len, &shift, &byte);
+        if(gif->read_error) {
+            lv_free(table);
+            return -1;
+        }
         if(key == clear) continue;
         if(key == stop || key == 0x1000) break;
         if(ret == 1) key_size++;
+        if(key >= table->nentries) {
+            ESP_LOGW(TAG, "LZW key %u out of range (nentries=%d)", (unsigned)key, table->nentries);
+            lv_free(table);
+            return -1;
+        }
         entry = table->entries[key];
         str_len = entry.length;
 	if(frm_off + str_len > frm_size){
@@ -609,8 +636,11 @@ read_image_data(gd_GIF * gif, int interlace)
             gif->frame[(gif->fy + y) * gif->width + gif->fx + x] = entry.suffix;
             if(entry.prefix == 0xFFF)
                 break;
-            else
-                entry = table->entries[entry.prefix];
+            if(entry.prefix >= table->nentries) {
+                lv_free(table);
+                return -1;
+            }
+            entry = table->entries[entry.prefix];
         }
         frm_off += str_len;
         if(key < table->nentries - 1 && !table_is_full)
@@ -759,6 +789,15 @@ void
 gd_rewind(gd_GIF * gif)
 {
     gif->loop_count = -1;
+    gif->read_error = 0;
+    memset(&gif->gce, 0, sizeof(gif->gce));
+    gif->fx = 0;
+    gif->fy = 0;
+    gif->fw = 0;
+    gif->fh = 0;
+    if(gif->canvas) {
+        memset(gif->canvas, 0, (size_t)gif->width * gif->height * 4);
+    }
     f_gif_seek(gif, gif->anim_start, LV_FS_SEEK_SET);
 }
 
@@ -789,9 +828,18 @@ static bool f_gif_open(gd_GIF * gif, const void * path, bool is_file)
 static void f_gif_read(gd_GIF * gif, void * buf, size_t len)
 {
     if(gif->is_file) {
-        lv_fs_read(&gif->fd, buf, len, NULL);
+        uint32_t br = 0;
+        if(lv_fs_read(&gif->fd, buf, len, &br) != LV_FS_RES_OK || br != len) {
+            memset(buf, 0, len);
+            gif->read_error = 1;
+        }
     }
     else {
+        if(!gif->data || (gif->data_size > 0 && (gif->f_rw_p > gif->data_size || len > gif->data_size - gif->f_rw_p))) {
+            memset(buf, 0, len);
+            gif->read_error = 1;
+            return;
+        }
         memcpy(buf, &gif->data[gif->f_rw_p], len);
         gif->f_rw_p += len;
     }
@@ -801,13 +849,20 @@ static int f_gif_seek(gd_GIF * gif, size_t pos, int k)
 {
     if(gif->is_file) {
         lv_fs_seek(&gif->fd, pos, k);
-        uint32_t x;
+        uint32_t x = 0;
         lv_fs_tell(&gif->fd, &x);
         return x;
     }
     else {
-        if(k == LV_FS_SEEK_CUR) gif->f_rw_p += pos;
-        else if(k == LV_FS_SEEK_SET) gif->f_rw_p = pos;
+        size_t target = gif->f_rw_p;
+        if(k == LV_FS_SEEK_CUR) target += pos;
+        else if(k == LV_FS_SEEK_SET) target = pos;
+        if(gif->data_size > 0 && target > gif->data_size) {
+            gif->f_rw_p = gif->data_size;
+            gif->read_error = 1;
+        } else {
+            gif->f_rw_p = (uint32_t)target;
+        }
         return gif->f_rw_p;
     }
 }

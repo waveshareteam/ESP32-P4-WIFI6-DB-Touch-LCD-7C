@@ -348,6 +348,29 @@ bool XiaozhiAudioProcessor::enableVoiceProcessing(bool enable)
     return true;
 }
 
+void XiaozhiAudioProcessor::resetInputBuffer()
+{
+    SemaphoreLock afe_lock(afe_mutex_);
+    if (!afe_lock || !ready_.load() || shutting_down_.load() ||
+            !afe_iface_ || !afe_data_) {
+        return;
+    }
+    {
+        SemaphoreLock input_lock(input_mutex_);
+        if (input_lock) {
+            input_buffer_.clear();
+        }
+    }
+    {
+        SemaphoreLock output_lock(output_mutex_);
+        if (output_lock) {
+            output_buffer_.clear();
+            vad_speaking_.store(false);
+        }
+    }
+    afe_iface_->reset_buffer(afe_data_);
+}
+
 bool XiaozhiAudioProcessor::isReady() const
 {
     return ready_.load() && !shutting_down_.load();

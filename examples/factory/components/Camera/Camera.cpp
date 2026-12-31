@@ -40,20 +40,7 @@ LV_IMG_DECLARE(img_app_camera);
 #define ALIGN_UP(num, align) (((num) + ((align) - 1)) & ~((align) - 1))
 
 namespace esp_brookesia::apps {
-// The PPA cover-fills the LCD panel with the camera's native frame. When
-// frame and panel orientations differ, the frame is turned a quarter turn.
-// Three hardware rules drive the geometry:
-//   * the SRM scale factor is quantised to 1/16 steps, so a plain float ratio
-//     leaves black bands;
-//   * the scaled output block must stay inside out.pic_w x out.pic_h, so the
-//     picture cannot simply be over-scaled and clipped;
-//   * the (rotated) block is placed at the output offset, so an exact-size
-//     block at (0,0) covers the whole output picture whatever the anchor is.
-// The crop is therefore derived from the quantised factor so that the scaled
-// output is exactly the panel size.
 static constexpr uint32_t CAMERA_PPA_SCALE_STEPS_PER_UNIT = 16;
-// Upscale limit searched when no factor gives an exact panel-size output.
-static constexpr uint32_t CAMERA_PPA_SCALE_SEARCH_STEPS = 16;
 // Extra counter-clockwise rotation applied to the camera sensor frame on the native LCD panel.
 static constexpr ppa_srm_rotation_angle_t CAMERA_PANEL_ROTATION_CCW = PPA_SRM_ROTATION_ANGLE_90;
 // Mirror flags applied after rotation in PPA SRM (offset OV5647's default single-axis flip).
@@ -102,106 +89,45 @@ struct CaptureRequest {
     SemaphoreHandle_t done;
 };
 
-struct CoverCropConfig {
-    uint32_t crop_x;
-    uint32_t crop_y;
-    uint32_t crop_w;
-    uint32_t crop_h;
-    float scale_x;
-    float scale_y;
-    ppa_srm_rotation_angle_t rotation;
+struct PanelFit {
+    uint32_t offset_x;
+    uint32_t offset_y;
+    float scale;
+    uint32_t trim_x;
 };
 
-// Number of source pixels that the hardware scales to exactly `dst` pixels
-// at `steps`/16, or 0 when no such count exists. The PPA truncates the
-// scaled size, so the smallest count that reaches `dst` is the only one.
-static uint32_t exactKeep(uint32_t dst, uint32_t steps)
+// Trim only the live preview. Sensor X becomes vertical after the 90-degree turn.
+// The LCD buffers are cleared to black when the preview starts.
+static PanelFit computePanelFit(uint32_t src_w, uint32_t src_h, const board_display_info_t &panel)
 {
-    constexpr uint32_t STEPS = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
-    const uint64_t need = static_cast<uint64_t>(dst) * STEPS;
-    const uint32_t keep = static_cast<uint32_t>((need + steps - 1) / steps);
-    return (static_cast<uint64_t>(keep) * steps / STEPS == dst) ? keep : 0;
-}
-
-static CoverCropConfig computeCoverCrop(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
-                                        ppa_srm_rotation_angle_t rotation)
-{
-    constexpr uint32_t STEPS = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
-    CoverCropConfig crop = {
-        .crop_x = 0,
-        .crop_y = 0,
-        .crop_w = src_w,
-        .crop_h = src_h,
-        .scale_x = 0.0f,
-        .scale_y = 0.0f,
-        .rotation = PPA_SRM_ROTATION_ANGLE_0,
+    if (!src_w || !src_h) {
+        return {};
+    }
+    constexpr uint32_t unit = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
+    const bool swap = isQuarterTurn(CAMERA_PANEL_ROTATION_CCW);
+    // 800 x 960 at 12/16 gives 720 x 600 after rotation. Keep captures uncropped.
+    const uint32_t trim_x = (swap && src_w == 1280 && src_h == 960 &&
+                             panel.width == 1024 && panel.height == 600) ? 240 : 0;
+    src_w -= 2 * trim_x;
+    const uint32_t w = swap ? src_h : src_w;
+    const uint32_t h = swap ? src_w : src_h;
+    const uint32_t x_steps = panel.width * unit / w;
+    const uint32_t y_steps = panel.height * unit / h;
+    const uint32_t steps = x_steps < y_steps ? x_steps : y_steps;
+    return {
+        (panel.width - w * steps / unit) / 2,
+        (panel.height - h * steps / unit) / 2,
+        static_cast<float>(steps) / unit,
+        trim_x,
     };
-
-    if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
-        return crop;
-    }
-
-    // Apply the explicit board-specific sensor rotation directly (do not auto-add 270 deg
-    // when source and panel orientations differ, since sensor orientation is fixed on PCB).
-    crop.rotation = rotation;
-    const bool quarter_turn = isQuarterTurn(crop.rotation);
-    const uint32_t along_w = quarter_turn ? src_h : src_w;
-    const uint32_t along_h = quarter_turn ? src_w : src_h;
-
-    // Smallest 1/16 step that covers both panel directions.
-    const uint64_t need_w = static_cast<uint64_t>(dst_w) * STEPS;
-    const uint64_t need_h = static_cast<uint64_t>(dst_h) * STEPS;
-    uint32_t steps = LV_MAX(static_cast<uint32_t>((need_w + along_w - 1) / along_w),
-                            static_cast<uint32_t>((need_h + along_h - 1) / along_h));
-    steps = steps ? steps : 1;
-
-    // Above 1:1 one source pixel spans more than one output pixel, so a step
-    // may have no exact crop; take the next step that has one.
-    uint32_t keep_along_w = 0;
-    uint32_t keep_along_h = 0;
-    for (uint32_t s = steps; s <= steps + CAMERA_PPA_SCALE_SEARCH_STEPS; s++) {
-        const uint32_t kw = exactKeep(dst_w, s);
-        const uint32_t kh = exactKeep(dst_h, s);
-        if (kw && kh && kw <= along_w && kh <= along_h) {
-            steps = s;
-            keep_along_w = kw;
-            keep_along_h = kh;
-            break;
-        }
-    }
-    if (!keep_along_w) {
-        // No exact fit: stay inside the panel and accept a 1px black edge.
-        keep_along_w = LV_MIN(static_cast<uint32_t>(need_w / steps), along_w);
-        keep_along_h = LV_MIN(static_cast<uint32_t>(need_h / steps), along_h);
-    }
-    keep_along_w = keep_along_w ? keep_along_w : 1;
-    keep_along_h = keep_along_h ? keep_along_h : 1;
-
-    const uint32_t keep_w = quarter_turn ? keep_along_h : keep_along_w;
-    const uint32_t keep_h = quarter_turn ? keep_along_w : keep_along_h;
-    crop.crop_x = (src_w - keep_w) / 2;
-    crop.crop_y = (src_h - keep_h) / 2;
-    crop.crop_w = keep_w;
-    crop.crop_h = keep_h;
-    crop.scale_x = static_cast<float>(steps) / static_cast<float>(STEPS);
-    crop.scale_y = crop.scale_x;
-
-    return crop;
-}
-
-// Plan the cover crop directly on the native panel, applying CAMERA_PANEL_ROTATION_CCW.
-static CoverCropConfig computePanelCrop(uint32_t src_w, uint32_t src_h, const board_display_info_t &panel)
-{
-    return computeCoverCrop(src_w, src_h, panel.width, panel.height, CAMERA_PANEL_ROTATION_CCW);
 }
 
 // Compute the CCW rotation from the raw sensor frame to upright top-down coordinates
 // (used by LVGL preview thumbnails and uploaded JPEGs). Since LVGL rotates upright UI
 // clockwise by board_display_get_rotation() onto the native panel, upright = panel_ccw + lvgl_cw.
-static ppa_srm_rotation_angle_t computeUprightRotation(uint32_t src_w, uint32_t src_h, const board_display_info_t &panel)
+static ppa_srm_rotation_angle_t computeUprightRotation()
 {
-    const CoverCropConfig panel_fit = computePanelCrop(src_w, src_h, panel);
-    return degreesToPpaCcw(ppaCcwToDegrees(panel_fit.rotation) + board_display_get_rotation());
+    return degreesToPpaCcw(ppaCcwToDegrees(CAMERA_PANEL_ROTATION_CCW) + board_display_get_rotation());
 }
 
 Camera *Camera::_instance = nullptr;
@@ -597,7 +523,7 @@ esp_err_t Camera::captureJpeg(uint8_t **data, size_t *length, CapturePreview *pr
 esp_err_t Camera::makePreview(const void *frame, CapturePreview *preview)
 {
     constexpr uint32_t STEPS = CAMERA_PPA_SCALE_STEPS_PER_UNIT;
-    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation(_camera_width, _camera_height, _display_info);
+    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation();
     const bool quarter_turn = isQuarterTurn(upright_rot);
     const uint32_t scaled_w = _camera_width * PREVIEW_SCALE_STEPS / STEPS;
     const uint32_t scaled_h = _camera_height * PREVIEW_SCALE_STEPS / STEPS;
@@ -836,7 +762,7 @@ esp_err_t Camera::captureJpegOnStreamCore(uint8_t **data, size_t *length, Captur
     size_t encode_src_size = _camera_buffer_size;
     uint32_t encode_w = _camera_width;
     uint32_t encode_h = _camera_height;
-    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation(_camera_width, _camera_height, _display_info);
+    const ppa_srm_rotation_angle_t upright_rot = computeUprightRotation();
     if (ret == ESP_OK && (upright_rot != PPA_SRM_ROTATION_ANGLE_0 || CAMERA_MIRROR_X || CAMERA_MIRROR_Y)) {
         if (_ppa_srm_handle == nullptr) {
             ppa_client_config_t ppa_srm_config = {
@@ -1006,20 +932,19 @@ esp_err_t Camera::startDummyPreview()
         }
     }
 
-    const CoverCropConfig crop = computePanelCrop(_camera_width, _camera_height, _display_info);
+    const PanelFit fit = computePanelFit(_camera_width, _camera_height, _display_info);
 
     ESP_LOGI(
         ESP_UTILS_LOG_TAG,
-        "Camera preview cover-fills %" PRIu32 "x%" PRIu32 " rotated %ddeg: block %" PRIu32 ",%" PRIu32
-        " %" PRIu32 "x%" PRIu32 " scale %.4f on %" PRIu32 "x%" PRIu32 ", %u frame buffers",
+        "Camera preview source %" PRIu32 "x%" PRIu32 " rotated %ddeg: trim X %" PRIu32 " per side, offset %" PRIu32 ",%" PRIu32
+        " scale %.4f on %" PRIu32 "x%" PRIu32 ", %u frame buffers",
         _camera_width,
         _camera_height,
-        static_cast<int>(crop.rotation) * 90,
-        crop.crop_x,
-        crop.crop_y,
-        crop.crop_w,
-        crop.crop_h,
-        crop.scale_x,
+        static_cast<int>(CAMERA_PANEL_ROTATION_CCW) * 90,
+        fit.trim_x,
+        fit.offset_x,
+        fit.offset_y,
+        fit.scale,
         _display_info.width,
         _display_info.height,
         _display_info.frame_buffer_num
@@ -1118,18 +1043,17 @@ esp_err_t Camera::handleFrame()
 
     const uint32_t display_w = _display_info.width;
     const uint32_t display_h = _display_info.height;
-    const CoverCropConfig crop = computePanelCrop(_camera_width, _camera_height, _display_info);
-    ESP_RETURN_ON_FALSE((crop.scale_x > 0.0f) && (crop.scale_y > 0.0f),
+    const PanelFit fit = computePanelFit(_camera_width, _camera_height, _display_info);
+    ESP_RETURN_ON_FALSE(fit.scale > 0.0f,
                         ESP_ERR_INVALID_SIZE, ESP_UTILS_LOG_TAG, "Invalid camera fit");
 
     ppa_srm_oper_config_t srm_config = {};
     srm_config.in.buffer = _camera_buffers[v4l2_buf.index];
     srm_config.in.pic_w = _camera_width;
     srm_config.in.pic_h = _camera_height;
-    srm_config.in.block_w = crop.crop_w;
-    srm_config.in.block_h = crop.crop_h;
-    srm_config.in.block_offset_x = crop.crop_x;
-    srm_config.in.block_offset_y = crop.crop_y;
+    srm_config.in.block_offset_x = fit.trim_x;
+    srm_config.in.block_w = _camera_width - 2 * fit.trim_x;
+    srm_config.in.block_h = _camera_height;
     srm_config.in.srm_cm = _camera_color_mode;
 
     srm_config.out.buffer = _lcd_buffers[lcd_buffer_index];
@@ -1139,13 +1063,13 @@ esp_err_t Camera::handleFrame()
                                  );
     srm_config.out.pic_w = display_w;
     srm_config.out.pic_h = display_h;
-    srm_config.out.block_offset_x = 0;
-    srm_config.out.block_offset_y = 0;
+    srm_config.out.block_offset_x = fit.offset_x;
+    srm_config.out.block_offset_y = fit.offset_y;
     srm_config.out.srm_cm = _lcd_color_mode;
 
-    srm_config.rotation_angle = crop.rotation;
-    srm_config.scale_x = crop.scale_x;
-    srm_config.scale_y = crop.scale_y;
+    srm_config.rotation_angle = CAMERA_PANEL_ROTATION_CCW;
+    srm_config.scale_x = fit.scale;
+    srm_config.scale_y = fit.scale;
     srm_config.mirror_x = CAMERA_MIRROR_X;
     srm_config.mirror_y = CAMERA_MIRROR_Y;
     srm_config.rgb_swap = 0;
